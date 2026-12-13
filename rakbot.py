@@ -1,5 +1,6 @@
 """Run one pinned PyRakBR client as an independent child process."""
 import json
+import cbt_group
 import math
 import os
 import re
@@ -120,13 +121,25 @@ def get_profile(ip, port, nick, password=None):
     return path
 
 
+def saved_cbt_profile(nick):
+    if not isinstance(nick, str) or len(nick) > 20 or not re.fullmatch(r"[A-Za-z]+_[A-Za-z]+", nick):
+        return False
+    account = read_account(profile_path(cbt_group.HOST, cbt_group.PORT, nick))
+    return (account.get("nick") == nick and account.get("ip") == cbt_group.HOST
+            and account.get("port") == cbt_group.PORT and isinstance(account.get("password"), str)
+            and bool(account["password"]))
+
+
 def launch(ip, port, nick, mode, password=None, proxy=None, tutorial=False, stats=False, levelup=False, cbt2=False):
-    if cbt2 and (str(ip), int(port)) != ("80.66.82.19", 7030):
+    if cbt2 and (str(ip), int(port)) != (cbt_group.HOST, cbt_group.PORT):
         raise ValueError("CBT-2 разрешён только для 80.66.82.19:7030")
     if cbt2:
         proxy = None
+    saved_only = cbt2 and mode == "existing"
+    if saved_only and (password is not None or not saved_cbt_profile(nick)):
+        raise ValueError("Профиль ЗБТ-2 недоступен")
     engine = prepare_engine()
-    profile = get_profile(ip, port, nick, password)
+    profile = profile_path(ip, port, nick) if saved_only else get_profile(ip, port, nick, password)
     status = profile.with_name("status.json")
     status.unlink(missing_ok=True)
     status.with_name("state.json").unlink(missing_ok=True)
@@ -260,6 +273,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     lock = Lock()
     spawn_options = None
     spawn_queued = False
+    group_session = cbt2 and mode == "existing"
+    group_spawn_sent = False
     spawn_number = 0
     last_task_key = None
     approach = SpawnApproach()
@@ -1141,12 +1156,15 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         nonlocal control_result, players_view, arrival_interaction
         if not control_request.exists():
             return
+        # Claim atomically so that a halt queued during processing survives.
+        claimed = control_request.with_suffix(".processing")
         try:
-            job = json.loads(control_request.read_text())
+            control_request.replace(claimed)
+            job = json.loads(claimed.read_text())
         except (OSError, ValueError):
             return
         finally:
-            control_request.unlink(missing_ok=True)
+            claimed.unlink(missing_ok=True)
         try:
             if time.time() - job["time"] > 15:
                 raise ValueError("Запрос устарел")
@@ -1167,6 +1185,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 api.sendchat(value)
                 result = "Автотекст передан движку" if action == "scheduled_chat" else "Сообщение передано движку"
             elif action in ("walk", "walk_interact"):
+                if group_session and (not world_seen or spawn_options is not None):
+                    raise ValueError("Персонаж ещё не появился в игре")
                 destination = world_point(value)
                 if destination is None:
                     raise ValueError("Некорректные координаты")
@@ -1184,6 +1204,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 else:
                     options = {"randomization": 0} if action == "walk_interact" else {}
                     movement_id = api.MoveToCoord(*destination, mode="walk", stop_on_dialog=True, **options)
+                    if group_session and (type(movement_id) is not int or movement_id <= 0):
+                        raise ValueError("Движок не принял маршрут")
                     result = f"Движение запущено: ID {movement_id}"
                     if action == "walk_interact":
                         if type(movement_id) is not int or movement_id <= 0:
@@ -1352,7 +1374,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                     approach_status = prefix + "У точки Дяди Славы, жду именную надпись NPC"
             spawned_here = spawn_queued and (approach.route or
                 (story_mode and world_point((character or {}).get("position")) is not None))
-            if (state in ("authenticated", "submitted") and tutorial_task
+            if group_session:
+                # A saved account may have no active tutorial. Require spawn and server position.
+                world_seen = spawn_queued and spawn_options is None and world_point(server_position) is not None
+            elif (state in ("authenticated", "submitted") and tutorial_task
                     and (server_position is not None or spawned_here)):
                 world_seen = True
             in_world = state in ("authenticated", "submitted") and world_seen
@@ -1364,7 +1389,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 action_status = kiosk_run.status
             kiosk_summary = kiosk_run.describe() if kiosk_run is not None else None
             last_interaction = interaction_reply.snapshot()
-            progress = (approach_status, action_status, tutorial_task, kiosk_summary, last_interaction)
+            progress = (approach_status, action_status, tutorial_task, kiosk_summary, last_interaction,
+                        control_result if group_session else None)
         summary = (state, in_world)
         changed = summary != last_state
         if changed:
@@ -1459,7 +1485,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             report("transport_error")
             return 1
         if cbt2:
-            if (str(account["ip"]), int(account["port"])) != ("80.66.82.19", 7030):
+            if (str(account["ip"]), int(account["port"])) != (cbt_group.HOST, cbt_group.PORT):
                 raise ValueError("CBT-2 разрешён только для 80.66.82.19:7030")
             import brversion
             brversion.attach_session_join(bot.session, account["ip"], account["port"], note=note, force=True)
@@ -1527,6 +1553,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             type(item) is int and item == spawn_id for item in spawn_options
                         )
                     if offered:
+                        if group_session:
+                            group_spawn_sent = True
                         sent = bot.api.select_spawn(spawn_id)
                         with lock:
                             note(f"Выбор спавна {spawn_id}: " + ("поставлен в очередь" if sent else "не отправлен"))
@@ -1538,6 +1566,16 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                     with lock:
                         server_queue = False
                         server_queue_text = None
+                if group_session and not group_spawn_sent and auth_state in ("authenticated", "submitted"):
+                    with lock:
+                        option = next((v for v in (spawn_options or []) if type(v) is int and v >= 0), None)
+                    if option is not None:
+                        group_spawn_sent = True
+                        try:
+                            bot.api.select_spawn(option)
+                            note(f"ЗБТ-2 · запрошен спавн {option}")
+                        except Exception as exc:
+                            note("ЗБТ-2 · не удалось выбрать спавн " + type(exc).__name__)
                 if mm["enabled"] and auth_state in ("authenticated", "submitted"):
                     with lock:
                         first_spawn = next((v for v in (spawn_options or []) if type(v) is int), None)

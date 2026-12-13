@@ -17,6 +17,7 @@ from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 import rakbot
+import cbt_group
 import registry
 from resources import MIB, memory_budget, launch_headroom
 from proxy_check import local_test, configured_test
@@ -469,6 +470,10 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def begin_mode(update, context, mode):
+    shared = context.bot_data
+    if mode == "cbt2" and running(context) and cbt_group.active(shared, shared.get("batch")):
+        context.user_data.clear()
+        return await cbt_group_panel(update, context, shared["batch"])
     if running(context):
         await show_screen(update, "Сначала остановите запущенные RakBot.", reply_markup=menu())
         return
@@ -478,6 +483,20 @@ async def begin_mode(update, context, mode):
         await show_screen(update, "Введите IP:Port сервера (например, 80.66.82.51:5125):", reply_markup=keyboard([[("↩ Отмена", "menu")]]))
         return
     if mode == "cbt2":
+        await show_screen(update, "🧪 ЗБТ-2 · Выберите режим\n\n"
+                          "Группа онлайн остаётся в игре для ваших заданий. При регистрации бот выходит после сохранения аккаунта.",
+                          reply_markup=keyboard([[("🎮 Группа онлайн", "cbt:group")],
+                                                 [("📝 Регистрация", "cbt:register")], [("↩ Назад", "menu")]]))
+        return
+    if mode == "cbt_group":
+        context.user_data.update(step="cbt_accounts")
+        limit = min(max_bots(), cbt_group.MAX_ONLINE)
+        await show_screen(update, f"🎮 Группа онлайн · до {limit} ботов\n\n"
+                          "Пришлите сохранённые ники ЗБТ-2 по одному в строке, без паролей.\n"
+                          "Боты войдут по очереди и останутся в игре вместе.",
+                          reply_markup=keyboard([[("↩ Назад", "mode:cbt2")]]))
+        return
+    if mode == "cbt_register":
         context.user_data.update(step="count", mode="auto", cbt2=True, register=True, accounts=[])
         await show_screen(update, "🧪 CBT-2\n\nСервер фиксирован: 80.66.82.19:7030\nНики и пароли новых аккаунтов будут сохранены в accounts.json.\n\nСколько ботов запустить? (1–900)", reply_markup=keyboard([[ ("↩ Отмена", "menu")]]))
         return
@@ -507,7 +526,7 @@ async def set_count(update, context, value):
         return
     data.update(count=int(value), accounts=[])
     if data.get("cbt2"):
-        data.update(ip="80.66.82.19", port=7030)
+        data.update(ip=cbt_group.HOST, port=cbt_group.PORT)
         used = set()
         for _ in range(data["count"]):
             nick = rakbot.random_nick(data["ip"], data["port"], used)
@@ -525,7 +544,9 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     value = update.message.text.strip()
     data = context.user_data
 
-    if data.get("step") == "proxy_address":
+    if data.get("step") in ("cbt_accounts", "cbt_walk"):
+        await cbt_group_input(update, context, value)
+    elif data.get("step") == "proxy_address":
         await receive_proxy(update, context, value)
     elif data.get("step") in ("message_texts", "message_interval"):
         await receive_message_settings(update, context, value)
@@ -636,7 +657,13 @@ async def accept_password(update, context, password):
 async def launch_accounts(update, context):
     data = context.user_data
     register = data.get("register") is True
+    group = data.get("cbt2") is True and not register
     count_limit = CBT2_MAX if data.get("cbt2") else (REG_MAX if register else max_bots())
+    if group:
+        count_limit = min(max_bots(), cbt_group.MAX_ONLINE)
+        if data["mode"] != "existing" or data["count"] != len(data["accounts"]):
+            data.clear()
+            return await show_screen(update, "Некорректная группа.", reply_markup=menu())
     if running(context) or not 1 <= data["count"] <= count_limit:
         data.clear()
         await show_screen(update, "Запуск недоступен. Проверьте лимит и остановите текущие процессы.", reply_markup=menu())
@@ -657,10 +684,14 @@ async def launch_accounts(update, context):
     tutorial = mode == "auto" and not register and load_settings().get("tutorial") is True
     data.clear()
     shared = context.bot_data
-    shared.update(batch_total=count, batch_attempted=0, stop_launch=False)
+    shared.update(batch_total=count, batch_attempted=0, stop_launch=False,
+                  cbt_group=shared["batch"] if group else None)
     shared["reg"] = ({"ip": ip, "port": port, "total": count, "created": 0, "with_id": 0, "failed": 0, "current": "—",
                       "started": time.strftime("%d.%m.%Y %H:%M:%S")} if register else None)
-    await show_screen(update, "🚀 Запуск начат. Следите за отдельным сообщением очереди или откройте статус.", reply_markup=menu())
+    if group:
+        await cbt_group_panel(update, context, shared["batch"], "Запуск начат. Нажмите «Обновить» после входа.")
+    else:
+        await show_screen(update, "🚀 Запуск начат. Следите за отдельным сообщением очереди или откройте статус.", reply_markup=menu())
     progress = await update.effective_chat.send_message(
         "📝 Регистрация\n\nПодготовка запуска\n\n" + reg_summary(shared["reg"]) if register else
         "📡 Статус подключений\n\nПодготовка запуска\n\n" + batch_summary(shared),
@@ -671,7 +702,7 @@ async def launch_accounts(update, context):
     )
     endpoint = os.environ.get("BOT_AUTOTEXT_TEST_ENDPOINT")
     texts, interval = message_options()
-    if auto_messages_enabled() and texts and endpoint == f"{ip}:{port}":
+    if not group and auto_messages_enabled() and texts and endpoint == f"{ip}:{port}":
         shared["message_bot"] = "auto"
         shared["message_task"] = asyncio.create_task(periodic_auto_messages(shared, texts, interval, endpoint))
 
@@ -724,6 +755,10 @@ def reg_summary(reg):
 async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tutorial=False, cbt2=False):
     entries = shared["bots"]
     previous = progress.text
+    group = cbt_group.active(shared, shared.get("batch"))
+    if group and (not cbt2 or mode != "existing" or shared.get("reg") or proxy or tutorial
+                  or len(accounts) > min(max_bots(), cbt_group.MAX_ONLINE)):
+        raise ValueError("Некорректный режим группы ЗБТ-2")
 
     async def publish(header="Поочерёдный запуск", final=False):
         nonlocal previous
@@ -734,6 +769,9 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
         if text != previous:
             try:
                 markup = keyboard([[("⏹ Стоп регистрации", "reg:stop")]]) if shared.get("reg") and not final else None
+                if group and final and not shared["stop_launch"]:
+                    markup = keyboard([[("🎮 Задачи группы", f"cg:{shared['batch']}:view"),
+                                        ("⏹ Отключить", f"cg:{shared['batch']}:stop")]])
                 await progress.edit_text(text, reply_markup=markup)
                 previous = text
             except TelegramError:
@@ -770,7 +808,8 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                 logging.getLogger(__name__).error("RakBot launch failed: %s", type(exc).__name__)
             else:
                 entry = {"process": process, "status": status, "nick": nick,
-                         "endpoint": f"{ip}:{port}", "proxy": bool(proxy), "tutorial_enabled": tutorial}
+                         "endpoint": f"{ip}:{port}", "proxy": bool(proxy), "tutorial_enabled": tutorial,
+                         "cbt_group": group}
                 entries[number] = entry
                 deadline = asyncio.get_running_loop().time() + 60
                 while not shared["stop_launch"] and process.poll() is None:
@@ -1224,6 +1263,8 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE, pag
         navigation.append(("▶", f"status:page:{page + 1}"))
     if navigation:
         rows.append(navigation)
+    if cbt_group.active(shared, shared.get("batch")):
+        rows.append([("🎮 Задачи группы ЗБТ-2", f"cg:{shared['batch']}:view")])
     if story_infos(shared):
         rows.append([("📋 ЛОГ", f"lvl:log:{shared['batch']}:open")])
     rows.append([("🔄 Обновить", f"status:page:{page}"), ("↩ Меню", "menu")])
@@ -1552,6 +1593,7 @@ async def stop_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     stop_messages(context.bot_data)
     await cancel_launch(context.bot_data)
     await asyncio.gather(*(stop_process(entry) for entry in entries.values()))
+    context.bot_data.pop("cbt_group", None)
     context.user_data.pop("step", None)
     await show_screen(update, "Все RakBot остановлены.", reply_markup=menu())
 
@@ -1571,16 +1613,19 @@ def control_keyboard(prefix):
     ])
 
 
-async def queue_control(update, context, entry, number, action, value=None, dialog=None, snapshot=None):
-    prefix = f"{context.bot_data['batch']}:{number}"
-    markup = control_keyboard(prefix)
+def write_control(entry, action, value=None, dialog=None):
     if entry["process"].poll() is not None:
-        await show_screen(update, "Процесс не работает.", reply_markup=markup)
-        return
+        return "Процесс не работает."
     path = entry["status"].with_name("control_request.json")
     if path.exists():
-        await show_screen(update, "Предыдущее действие ещё ожидает обработки.", reply_markup=markup)
-        return
+        # Stop can replace a queued walk. Leave all other manual requests intact.
+        try:
+            supersede = (entry.get("cbt_group") and action == "halt"
+                         and json.loads(path.read_text()).get("action") in ("walk", "walk_interact"))
+        except (OSError, ValueError, AttributeError):
+            supersede = False
+        if not supersede:
+            return "Предыдущее действие ещё ожидает обработки."
     job = {"action": action, "value": value, "time": time.time()}
     if dialog:
         job.update(dialog_id=dialog.get("dialog_id"), dialog_updated=dialog.get("updated_at"))
@@ -1589,7 +1634,105 @@ async def queue_control(update, context, entry, number, action, value=None, dial
         tmp.write_text(json.dumps(job, ensure_ascii=False))
         tmp.replace(path)
     except OSError:
-        await show_screen(update, "Не удалось записать запрос движку.", reply_markup=markup)
+        return "Не удалось записать запрос движку."
+    return None
+
+
+async def cbt_group_panel(update, context, batch, note=""):
+    shared = context.bot_data
+    if not cbt_group.active(shared, batch):
+        await show_screen(update, "Группа уже сменилась. Откройте «Статус».", reply_markup=menu())
+        return
+    entries = bots(context)
+    lines = ["🧪 ЗБТ-2 · Группа онлайн"]
+    rows = []
+    for number, entry in entries.items():
+        lines.append(f"#{number} {entry['nick']} · " + cbt_group.describe(entry, read_status(entry)))
+        rows.append([(f"🎮 #{number} {entry['nick']}", f"b:{batch}:{number}:control")])
+    if not entries:
+        lines.append("Боты ещё не подключены.")
+    if note:
+        lines.extend(["", note])
+    rows.extend([[("🚶 Задать маршрут", f"cg:{batch}:walk"), ("🛑 Стоп движения", f"cg:{batch}:halt")],
+                 [("🔄 Обновить", f"cg:{batch}:view"), ("📊 Статус", "status")],
+                 [("⏹ Отключить группу", f"cg:{batch}:stop"), ("↩ Меню", "menu")]])
+    await show_screen(update, "\n".join(lines), reply_markup=keyboard(rows))
+
+
+async def cbt_group_tasks(update, context, batch, routes=None):
+    if not cbt_group.active(context.bot_data, batch):
+        return await cbt_group_panel(update, context, batch)
+    results = []
+    for number, entry in bots(context).items():
+        if routes is not None and number not in routes:
+            continue
+        if not entry.get("cbt_group") or entry["process"].poll() is not None:
+            message = "отключён"
+        elif routes is None:
+            message = write_control(entry, "halt") or "остановка в очереди"
+        else:
+            details = read_status(entry)
+            if not cbt_group.ready(details):
+                message = "ещё не в игре"
+            elif details.get("frozen") or (details.get("character") or {}).get("sync") != "onfoot":
+                message = "ходьба недоступна"
+            else:
+                message = write_control(entry, "walk", routes[number]) or "маршрут в очереди"
+        results.append(f"#{number} · {message}")
+    await cbt_group_panel(update, context, batch, "\n".join(results))
+
+
+async def cbt_group_action(update, context, batch, action):
+    if not cbt_group.active(context.bot_data, batch):
+        return await cbt_group_panel(update, context, batch)
+    context.user_data.clear()
+    if action == "stop":
+        context.args = []
+        return await stop_command(update, context)
+    if action == "halt":
+        return await cbt_group_tasks(update, context, batch)
+    if action == "walk":
+        context.user_data.update(step="cbt_walk", control_batch=batch)
+        await show_screen(update, "🚶 Маршрут для ЗБТ-2\n\n"
+                          "Общая цель для ботов в игре — три координаты X Y Z.\n"
+                          "Для отдельных ботов укажите номер перед координатами, по одной строке на бота.\n\n"
+                          "1 2744.26 -2428.93 21.82\n2 2748.46 -2442.06 21.81",
+                          reply_markup=keyboard([[("↩ Отмена", f"cg:{batch}:view")]]))
+        return
+    await cbt_group_panel(update, context, batch)
+
+
+async def cbt_group_input(update, context, value):
+    data = context.user_data
+    if data["step"] == "cbt_accounts":
+        try:
+            accounts = cbt_group.accounts(value, max_bots(), rakbot.saved_cbt_profile)
+        except ValueError as exc:
+            await show_screen(update, str(exc), reply_markup=keyboard([[("↩ Отмена", "menu")]]))
+            return
+        data.clear()
+        data.update(mode="existing", cbt2=True, accounts=accounts, count=len(accounts),
+                    ip=cbt_group.HOST, port=cbt_group.PORT)
+        return await launch_accounts(update, context)
+    batch = data.get("control_batch")
+    if not cbt_group.active(context.bot_data, batch):
+        data.clear()
+        return await cbt_group_panel(update, context, batch)
+    try:
+        routes = cbt_group.destinations(value, bots(context))
+    except ValueError as exc:
+        await show_screen(update, str(exc), reply_markup=keyboard([[("↩ Отмена", f"cg:{batch}:view")]]))
+        return
+    data.clear()
+    await cbt_group_tasks(update, context, batch, routes)
+
+
+async def queue_control(update, context, entry, number, action, value=None, dialog=None, snapshot=None):
+    prefix = f"{context.bot_data['batch']}:{number}"
+    markup = control_keyboard(prefix)
+    problem = write_control(entry, action, value, dialog)
+    if problem:
+        await show_screen(update, problem, reply_markup=markup)
         return
     if action == "walk_interact":
         body = "Маршрут поставлен в очередь. После прибытия бот нажмёт кнопку. Ответ появится в «Окнах игры»."
@@ -1811,6 +1954,11 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
                 await update.effective_chat.send_document(f, filename="accounts.json", caption=f"Записей: {registry.count()}")
         else:
             await update.effective_chat.send_message("accounts.json пока пуст.")
+    elif action in ("cbt:group", "cbt:register"):
+        await begin_mode(update, context, "cbt_group" if action == "cbt:group" else "cbt_register")
+    elif re.fullmatch(r"cg:[0-9a-f]{8}:(view|walk|halt|stop)", action):
+        _, batch, task = action.split(":")
+        await cbt_group_action(update, context, batch, task)
     elif action in ("mode:existing", "mode:auto", "mode:register", "mode:levelup", "mode:cbt2"):
         await begin_mode(update, context, action.split(":")[1])
     elif action in ("lvl:story:on", "lvl:story:off"):
