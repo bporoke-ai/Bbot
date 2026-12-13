@@ -217,6 +217,8 @@ def kiosk_target(pos, icons, labels, pickups, checkpoint, previous=None, recorde
 
 class KioskRun:
     """One per quest, never shared between bots. Only the worker loop calls the game API."""
+    version = 4
+
     def __init__(self, previous=None, send_request=None, *, story=False):
         self.previous = point(previous)
         self.send_request = send_request
@@ -390,21 +392,35 @@ class KioskRun:
             return "персонаж отошёл от места нажатия"
         return None
 
-    def client_order_ready(self, api, now, current):
-        """Limited fallback when the server removes the active kiosk without sending SHOP_FOOD."""
+    def client_order_at(self, api, now, current, delivered):
+        """Use the original counter only. Delivery is not proof of a purchase."""
         if (not self.story or not self.guide_position or self.counter_pickup is None
-                or not self.retry_accepted or not self.guide_close_sent or self.guide_reopened
+                or not self.guide_close_sent or self.guide_reopened
                 or self.guide_id not in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
-                or now < self.next_try or now > self.next_try + MENU_TIMEOUT
+                or now < self.next_try
                 or self.open or self.closed or self.unsafe or self.food_hint or self.food_notice_at is not None
                 or self.menu_events or self.menu_packets):
-            return False
+            return None
         generation = self.generation
+        if self.menu_retried:
+            if not self.retry_accepted:
+                return None
+            due = self.next_try
+        else:
+            # Acknowledged interaction + food guide + vanished pickup. Allow
+            # the same time for a delayed menu without a second hand press.
+            if not delivered or not delivered(self.counter_pickup):
+                return None
+            due = self.next_try + MENU_TIMEOUT
+        if now > due + MENU_TIMEOUT:
+            return None
         pickups = api.getallpickups()
-        return (isinstance(pickups, dict) and self.counter_pickup not in pickups
-                and not self.counter_blocker(api, point(api.getbotposition()))
-                and (not current or current()) and self.generation == generation
-                and not self.menu_packets and not self.menu_events and not self.food_hint)
+        if (not isinstance(pickups, dict) or self.counter_pickup in pickups
+                or self.counter_blocker(api, point(api.getbotposition()))
+                or (current and not current()) or self.generation != generation
+                or self.menu_packets or self.menu_events or self.food_hint):
+            return None
+        return due
 
     def retry_menu(self, api, now, current=None):
         """Recover once at the original counter, including servers without a close echo."""

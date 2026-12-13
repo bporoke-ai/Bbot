@@ -31,6 +31,12 @@ class TutorialTransportDiagnostics:
             self.cinematic.clear()
             self.watched.clear()
 
+    def begin_kiosk(self):
+        """Forget only earlier kiosk receipts, without marking any new requests."""
+        with self.lock:
+            self.records = {k: v for k, v in self.records.items() if not k.startswith("kiosk_")}
+            self.watched = {k: v for k, v in self.watched.items() if not v.startswith("kiosk_")}
+
     def watch(self, payload, name):
         with self.lock:
             self.watched[payload] = name

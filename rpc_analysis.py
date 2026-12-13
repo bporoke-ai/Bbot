@@ -314,20 +314,22 @@ def format_analysis(details, previous=False):
     if view["events"]:
         lines += ["", "Хронология · секунды от начала наблюдения"]
         lines += [f"+{when:.2f}  {event}" for when, event in view["events"]]
-    if view["kiosk"] and not previous and details.get("story_kiosk"):
+    if view["kiosk"] and not previous:
         guide = details.get("kiosk_guide") or {}
         mode = guide.get("mode")
-        lines += ["", f"Киоск v3 · {view.get('elapsed', 0)} с"]
+        lines += ["", f"Киоск v4 · {view.get('elapsed', 0)} с"]
+        if details.get("kiosk_version") != 4:
+            lines.append("Версия игрового процесса не совпадает. Обновите все файлы и перезапустите проект.")
         if mode in ("Level UP", "Авто"):
-            lines[-1] += " · " + mode
+            lines.append("Режим · " + mode)
             if guide.get("button"):
                 lines.append("Нижняя кнопка · попытка нажатия")
             elif guide.get("sent"):
                 lines.append("Нижняя кнопка не найдена · запрос закрытия 87")
             if not guide.get("bound") and not guide.get("confirmed"):
                 lines.append("Нет привязки подсказки к месту нажатия 18.")
-        elif view["guide"]:
-            lines.append("В процессе бота нет данных v3. Проверьте перезапуск.")
+        elif view["guide"] and details.get("kiosk_version") == 4:
+            lines.append("Получен пакет 87, данные подсказки пока не распознаны.")
         packets = (details.get("tutorial_transport") or {}).get("packets", {})
         close = packets.get("kiosk_guide_87") or {}
         if close.get("ack_at"):

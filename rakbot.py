@@ -208,6 +208,12 @@ def is_tutorial_confirmation(dialog):
     )
 
 
+def kiosk_delivery_confirmed(diagnostics, pickup):
+    packets = diagnostics.snapshot()["packets"]
+    return all(packets.get(name, {}).get("ack_at") for name in (
+        f"kiosk_interact_{pickup}", f"kiosk_interact_{CONTEXT_INTERACTION}", "kiosk_guide_87"))
+
+
 def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False):
     tutorial = (mode == "auto" or levelup) and tutorial
     story_mode = bool(levelup and tutorial)
@@ -295,12 +301,17 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     tutorial_npc_answered = None
     tutorial_trace = deque(maxlen=80)
     transport_diagnostics = TutorialTransportDiagnostics()
+    kiosk_v4 = (getattr(KioskRun, "version", None) == 4
+                and getattr(story_actions, "kiosk_version", None) == 4
+                and callable(getattr(transport_diagnostics, "begin_kiosk", None)))
     if story_actions is not None:
         def trace_food_request(item_id):
             payload = build_json_packet(InterfaceID.SHOP_FOOD, {"t": 1, "r": item_id})
             transport_diagnostics.watch(payload, f"kiosk_food_{item_id}")
 
         story_actions.trace_food_request = trace_food_request
+        if kiosk_v4:
+            story_actions.kiosk_delivered = lambda pickup: kiosk_delivery_confirmed(transport_diagnostics, pickup)
     npc_keys = set()
     frozen = None
     checkpoint = None
@@ -650,6 +661,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             and task_key == "вернуться к дяде славе"):
                         slava_stand = KIOSK_START
                     kiosk_run = KioskRun(slava_stand, send_kiosk_request, story=story_mode) if task_key == KIOSK_TASK else None
+                    if kiosk_run is not None and kiosk_v4:
+                        transport_diagnostics.begin_kiosk()
                     analysis.quest(kiosk_run is not None)
                 last_task_key = task_key
                 if task_key != APPROACH_TASK:
@@ -1371,6 +1384,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                        "spawn_approach": approach_status,
                        "story_action_status": action_status,
                        "story_kiosk": kiosk_summary,
+                       "kiosk_version": 4 if kiosk_v4 else None,
                        "kiosk_target": kiosk_run.target_status if kiosk_run is not None else None,
                        "kiosk_guide": ({"id": kiosk_run.guide_id, "sent": kiosk_run.guide_close_sent,
                                         "mode": "Level UP" if story_mode else "Авто",

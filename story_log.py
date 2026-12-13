@@ -86,6 +86,9 @@ def format_story_log(number, info, details, alive, compact=False):
         if isinstance(trace, list) and trace:
             lines.append("Последние события:")
             lines.extend("• " + clean(x, 180) for x in trace[-8:])
+        if alive and p.get("stage_id") == "kiosk":
+            lines.append("Киоск v4 · игровой процесс" if details.get("kiosk_version") == 4
+                         else "⚠️ Версия киоска не совпадает. Обновите все файлы и перезапустите проект.")
         if not alive and details:
             lines.append("Данные последнего снимка; бот сейчас не выполняет задание.")
     return "\n".join(lines)

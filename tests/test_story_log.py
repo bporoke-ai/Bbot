@@ -18,6 +18,12 @@ class StoryLogTests(unittest.TestCase):
         self.shared["batch"] = "cafebabe"
         self.assertEqual(story_infos(self.shared), {})
 
+    def test_kiosk_worker_version(self):
+        details = {"story_progress": {"stage_id": "kiosk"}}
+        self.assertIn("не совпадает", format_story_log(1, self.info, details, True))
+        details["kiosk_version"] = 4
+        self.assertIn("Киоск v4 · игровой процесс", format_story_log(1, self.info, details, True))
+
     def test_live_snapshot(self):
         log = format_story_log(1, self.info, self.details, True)
         for expected in ("Ivan_Petrov", "Добыть руду", "21/28", "84%", "Начало добычи"):

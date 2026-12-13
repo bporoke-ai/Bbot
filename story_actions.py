@@ -232,6 +232,8 @@ class RouteRunner:
         return "Движение к точке %s/%s" % (self.index+1,len(self.points))
 
 class StoryActions:
+    kiosk_version = 4
+
     def __init__(self, config=None):
         self.config = config or {}
         self.stage = None
@@ -245,6 +247,7 @@ class StoryActions:
         self.answered_dialog = None
         self.order_file = None
         self.trace_food_request = None
+        self.kiosk_delivered = None
         self.case_requested = False
         self.case_collected = False
         self.disconnected = False
@@ -463,14 +466,21 @@ class StoryActions:
                 self._once(close_key, lambda: run.dismiss_guide(api, now),
                            f"Киоск · закрытие подсказки {KIOSK_GUIDE_INTERFACE}, ID {run.guide_id}")
         elif food_guide and (run.guide_close_sent or run.guide_close_confirmed):
-            retry = run.retry_menu(api, now, current) if ready else None
-            if retry:
-                self.status = retry
-            elif (ready and self.config.get("food_max_cost", 100) is None
-                    and self.config.get("food_client_choice") == 8
-                    and run.client_order_ready(api, now, current)):
+            due = None
+            if (ready and getattr(run, "version", None) == self.kiosk_version
+                    and self.config.get("food_max_cost", 100) is None
+                    and self.config.get("food_client_choice") == 8):
+                due = run.client_order_at(api, now, current, self.kiosk_delivered)
+            if generation != run.generation or (current and not current()):
+                return None
+            retry = run.retry_menu(api, now, current) if ready and due is None else None
+            if due is not None and now < due:
+                self.status = "Киоск · точка исчезла, доставка подтверждена, жду список блюд"
+            elif due is not None:
                 self._once("food_buy", lambda: self.send_food(api, 8),
                            "Киоск · точка исчезла, пробую блюдо ID 8 без списка")
+            elif retry:
+                self.status = retry
             elif run.menu_retried and not run.retry_accepted:
                 self.status = "Киоск · движок не принял повторное нажатие"
             elif run.menu_retried and not ready:
@@ -482,10 +492,16 @@ class StoryActions:
                 self.status = "Киоск · жду меню после подсказки"
             elif run.menu_packets != run.packets_before_guide:
                 self.status = "Киоск · пакет меню получен, жду распознавания"
-            elif not ready and run.guide_position:
+            elif not ready:
                 self.status = "Киоск · жду разблокировки управления для повторного нажатия"
+            elif not run.guide_position:
+                self.status = "Киоск · после подсказки меню ещё не пришло, место нажатия 18 не подтверждено"
+            elif run.unsafe:
+                self.status = "Киоск · валюта не подтверждена, покупка отключена"
+            elif run.food_hint:
+                self.status = "Киоск · остаётся открытым уведомление о еде"
             else:
-                self.status = "Киоск · после подсказки меню ещё не пришло"
+                self.status = "Киоск · повтор недоступен, жду меню"
         elif food_guide and run.guide_open:
             self.status = "Киоск · движок не отправил закрытие подсказки"
         elif self.sent & {"food_hint", "food_hint_draw"} and now < run.next_try:

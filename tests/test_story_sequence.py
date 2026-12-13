@@ -144,7 +144,10 @@ class StorySequence(unittest.TestCase):
     def test_worker_kiosk_guide_and_pickup_removal_without_menu(self):
         self.replay_opening(missing_close=True, client_only=True)
 
-    def replay_opening(self, *, missing_close, client_only=False):
+    def test_worker_confirmed_kiosk_delivery_without_menu(self):
+        self.replay_opening(missing_close=True, client_only=True, acknowledged=True)
+
+    def replay_opening(self, *, missing_close, client_only=False, acknowledged=False):
         events, callbacks, presses = [], {}, []
         def register(event, **kw):
             def bind(fn):
@@ -152,6 +155,7 @@ class StorySequence(unittest.TestCase):
                 return fn
             return bind
         api = Mock()
+        diagnostics = rakbot.TutorialTransportDiagnostics()
         api.session.players.bot.frozen = False
         api.session.connected = True
         api.getbotposition.return_value = ROUTES[3].spawn
@@ -222,6 +226,9 @@ class StorySequence(unittest.TestCase):
         now = [100.]
         def sleep(delay):
             now[0] += 0.25
+            if acknowledged and api.close_interface.called:
+                for name in ("kiosk_interact_2049", "kiosk_interact_18", "kiosk_guide_87"):
+                    diagnostics.mark(name, "ack_at")
             if not missing_close and api.close_interface.called and not api.setbotfood.called:
                 events.append("menu")
                 callbacks["on_ui"](api,87,dict(c=1))
@@ -248,6 +255,7 @@ class StorySequence(unittest.TestCase):
             "samp.packets":NS(PacketBuilder=Mock()),"samp.parsers":NS(RPC_PARSERS={}),
             "samp.sync":NS(PlayerSyncScheduler=Mock())}
         with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, modules), \
+                patch.object(rakbot, "TutorialTransportDiagnostics", return_value=diagnostics), \
                 patch.object(rakbot.signal,"signal"), patch.object(sys,"path",list(sys.path)), \
                 patch.dict(os.environ, {}, clear=True), patch("time.sleep",sleep), \
                 patch("time.monotonic",lambda:now[0]):
@@ -261,7 +269,10 @@ class StorySequence(unittest.TestCase):
             self.assertEqual(events,["approach","kiosk","order" if client_only else "menu","return_first","parking","enter_first",
                                      "drive_shop","driving"], str((details["story_action_status"],details["failure"],
                                                                   details["tutorial_trace"])))
-        if missing_close:
+        self.assertEqual(details["kiosk_version"], 4)
+        if acknowledged:
+            self.assertEqual([k for k,_ in presses], [2049,18])
+        elif missing_close:
             self.assertEqual([k for k,_ in presses], [2049,18,18])
             self.assertGreaterEqual(presses[2][1] - presses[1][1], 3)
             self.assertNotIn("закрытие подтверждено", str(details["previous_kiosk"]))

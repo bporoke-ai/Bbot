@@ -3,6 +3,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from rpc_analysis import Analysis, format_analysis
+from rakbot import kiosk_delivery_confirmed
+from transport_diagnostics import TutorialTransportDiagnostics
 from story_actions import StoryActions
 from story_kiosk import KioskRun, PATH
 
@@ -209,14 +211,76 @@ class GuideRecovery(unittest.TestCase):
                           current=lambda: cause != "manual")
                 self.api.setbotfood.assert_not_called()
 
+    def test_confirmed_delivery_and_removed_counter_without_echo(self):
+        trace = TutorialTransportDiagnostics()
+        self.actions.kiosk_delivered = lambda pickup: kiosk_delivery_confirmed(trace, pickup)
+        self.at_counter()
+        self.api.getallpickups.return_value = {}
+        self.tick(12.99)
+        for name in ("kiosk_interact_2049", "kiosk_interact_18", "kiosk_guide_87"):
+            trace.mark(name, "ack_at")
+        for t in (15.98, 16, 19.98):
+            self.tick(t)
+        self.api.setbotfood.assert_not_called()
+        self.assertIn("доставка подтверждена", self.actions.status)
+        self.tick(20)
+        self.tick(45)
+        self.assertEqual(self.presses(), [2049, 18])
+        self.api.setbotfood.assert_called_once_with(8)
+        self.assertFalse(self.run_state.guide_close_confirmed)
+        self.assertIn("задание не сменилось", self.actions.status)
+
+    def test_receipts_do_not_carry_to_another_counter_or_quest(self):
+        trace = TutorialTransportDiagnostics()
+        trace.mark("cinematic_stop", "ack_at")
+        for name in ("kiosk_interact_2049", "kiosk_interact_18", "kiosk_guide_87"):
+            self.assertFalse(kiosk_delivery_confirmed(trace, 2049))
+            trace.mark(name, "ack_at")
+        self.assertFalse(kiosk_delivery_confirmed(trace, 2050))
+        self.assertTrue(kiosk_delivery_confirmed(trace, 2049))
+        trace.begin_kiosk()
+        self.assertFalse(kiosk_delivery_confirmed(trace, 2049))
+        self.assertEqual(list(trace.snapshot()["packets"]), ["cinematic_stop"])
+
+    def test_confirmed_delivery_does_not_override_menu_or_position(self):
+        for case in ("menu", "moved", "blocked", "reappeared", "task_changed", "closed", "unparsed"):
+            with self.subTest(case=case):
+                self.setUp()
+                self.actions.kiosk_delivered = lambda pickup: True
+                self.at_counter()
+                self.api.getallpickups.return_value = {}
+                self.tick(12.99)
+                self.tick(16)
+                if case == "menu":
+                    self.run_state.receive(dict(o=1, items=[dict(id=12, price=120, name="Хот-Дог")]))
+                elif case == "moved":
+                    self.api.getbotposition.return_value = (0, 0, 0)
+                elif case == "reappeared":
+                    self.api.getallpickups.return_value = {2049: {}}
+                elif case == "closed":
+                    self.run_state.receive({"c": 1})
+                elif case == "unparsed":
+                    self.run_state.menu_packets += 1
+                self.tick(20, ready=case != "blocked", current=lambda: case != "task_changed")
+                if case == "menu":
+                    self.api.setbotfood.assert_called_once_with(12)
+                else:
+                    self.api.setbotfood.assert_not_called()
+
+    def test_old_worker_without_kiosk_summary_warns_owner(self):
+        analysis = Analysis()
+        analysis.quest(True)
+        text = format_analysis(dict(rpc_analysis=analysis.snapshot()))
+        self.assertIn("Версия игрового процесса не совпадает", text)
+
     def test_diagnostics_at_end_of_report(self):
         analysis = Analysis()
         analysis.quest(True)
         analysis.begin("Ларёк", "interact", 18)
         text = format_analysis(dict(rpc_analysis=analysis.snapshot(), story_kiosk="active",
-            kiosk_guide=dict(mode="Level UP", bound=True, sent=True, button=False),
+            kiosk_version=4, kiosk_guide=dict(mode="Level UP", bound=True, sent=True, button=False),
             story_action_status="Киоск · персонаж отошёл от места нажатия"))
-        self.assertGreater(text.index("Киоск v3"), text.index("Хронология"))
+        self.assertGreater(text.index("Киоск v4"), text.index("Хронология"))
         self.assertIn("Нижняя кнопка не найдена", text)
         self.assertTrue(text.endswith("персонаж отошёл от места нажатия"))
 

@@ -465,7 +465,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update) or update.effective_chat is None or update.effective_chat.type != "private":
         return
     context.user_data.clear()
-    await show_screen(update, "🤖 Bbot\n\nВыберите раздел:\n👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n⬆️ Level UP — афк-прокачка уровня\n📊 Статус — управление и обучение", reply_markup=menu())
+    await show_screen(update, "🤖 Bbot · Киоск v4\n\nВыберите раздел:\n👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n⬆️ Level UP — с сюжетом или без него\n📊 Статус — управление и обучение", reply_markup=menu())
 
 
 async def begin_mode(update, context, mode):
