@@ -141,7 +141,10 @@ class StorySequence(unittest.TestCase):
     def test_worker_kiosk_loses_pickup_and_never_echoes_close(self):
         self.replay_opening(missing_close=True)
 
-    def replay_opening(self, *, missing_close):
+    def test_worker_kiosk_guide_and_pickup_removal_without_menu(self):
+        self.replay_opening(missing_close=True, client_only=True)
+
+    def replay_opening(self, *, missing_close, client_only=False):
         events, callbacks, presses = [], {}, []
         def register(event, **kw):
             def bind(fn):
@@ -185,6 +188,8 @@ class StorySequence(unittest.TestCase):
                         return
                     api.getallpickups.return_value = {}
                     if api.close_interface.called:
+                        if client_only:
+                            return
                         events.append("menu")
                         callbacks["on_ui"](api,3,dict(o=1,items=FOOD))
                         return
@@ -221,9 +226,13 @@ class StorySequence(unittest.TestCase):
                 events.append("menu")
                 callbacks["on_ui"](api,87,dict(c=1))
                 callbacks["on_ui"](api,3,dict(o=1,items=FOOD))
+            if client_only and api.setbotfood.called and events[-1] == "kiosk":
+                self.assertGreaterEqual(now[0] - presses[-1][1], 4)
+                events.append("order")
+                quest(2)
             if api.setbotfood.called and events[-1]=="menu":
                 quest(2)
-            if now[0]>120:
+            if now[0]>135:
                 raise End()
         class Offline:
             def __init__(self,*args,**kwargs):
@@ -249,7 +258,7 @@ class StorySequence(unittest.TestCase):
             except End:
                 pass
             details = json.loads((Path(tmp)/"status.json").read_text())
-            self.assertEqual(events,["approach","kiosk","menu","return_first","parking","enter_first",
+            self.assertEqual(events,["approach","kiosk","order" if client_only else "menu","return_first","parking","enter_first",
                                      "drive_shop","driving"], str((details["story_action_status"],details["failure"],
                                                                   details["tutorial_trace"])))
         if missing_close:
@@ -257,7 +266,7 @@ class StorySequence(unittest.TestCase):
             self.assertGreaterEqual(presses[2][1] - presses[1][1], 3)
             self.assertNotIn("закрытие подтверждено", str(details["previous_kiosk"]))
         api.close_interface.assert_called_once_with(87)
-        api.setbotfood.assert_called_once_with(42)
+        api.setbotfood.assert_called_once_with(8 if client_only else 42)
         api.setbotvehicle.assert_called_once_with(17,seat_id=0)
         self.assertIn(PATH[-1],[call.args for call in api.MoveToCoord.call_args_list])
         self.assertEqual(api.send_npc_dialog_response.call_count,2)

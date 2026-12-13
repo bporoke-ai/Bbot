@@ -116,18 +116,25 @@ def decode_food_rows(payload):
     return rows
 
 
-def hint_button(api, draws):
+def hint_button(api, draws, *, before_guide=None):
     """Only a live food guide can authorize its bottom-centre TextDraw."""
     if not draws:
         return None
     title = [i for i, (text, _) in draws.items() if normalize(text) == "еда и голод"]
-    if len(title) != 1:
-        return None
-    header = api.gettextdraw(title[0])
-    if not isinstance(header, dict) or normalize(header.get("text")) != "еда и голод":
+    if title:
+        if len(title) != 1:
+            return None
+        header = api.gettextdraw(title[0])
+        if not isinstance(header, dict) or normalize(header.get("text")) != "еда и голод":
+            return None
+    elif before_guide is None:
         return None
     matches = []
     for key, (label, selectable) in draws.items():
+        # Interface 87 can supply the title itself. In that case only consider
+        # controls that appeared with the guide, never a pre-existing HUD button.
+        if before_guide is not None and key in before_guide:
+            continue
         name = normalize(label).rstrip(".!")
         if not selectable or name not in HINT_BUTTONS | {""}:
             continue
@@ -216,6 +223,9 @@ class KioskRun:
         self.story = story
         self.hand_position = self.hand_time = None
         self.guide_position = None
+        self.before_guide = None
+        self.counter_pickup = None
+        self.retry_accepted = False
         self.menu_retried = False
         self.guide_reopened = False
         self.open = self.closed = self.plain = False
@@ -338,13 +348,13 @@ class KioskRun:
         food = guide_id in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
         # A new response to the second hand press can re-open the guide.
         # Repeated packets from a single press never require another close.
-        if self.story and self.menu_retried and food and not self.guide_reopened:
+        if self.menu_retried and food and not self.guide_reopened:
             self.guide_reopened = True
             self.guide_close_sent = False
         elif self.guide_open and str(self.guide_id) == str(guide_id):
             return None
         self.guide_position = None
-        if (self.story and food and self.last_button == CONTEXT_INTERACTION
+        if (food and self.last_button == CONTEXT_INTERACTION
                 and self.hand_time is not None and 0 <= time.monotonic() - self.hand_time <= MENU_TIMEOUT):
             self.guide_position = self.hand_position
         self.packets_before_guide = self.menu_packets
@@ -364,6 +374,38 @@ class KioskRun:
             self.guide_close_sent = True
         return result
 
+    def counter_blocker(self, api, pos):
+        if not pos:
+            return "нет координат персонажа"
+        if api.getbotsyncstate() != "onfoot" or (self.guide_position and api.getbotinterior() != 0):
+            return "персонаж не у уличного прилавка"
+        if api.getbottargetposition() is not None:
+            return "персонаж ещё движется"
+        # Map and pickup coordinates can disappear or change height when the
+        # interface opens. Compare to the actual position of the original press.
+        origin = self.guide_position or point(self.standing_at)
+        if not origin:
+            return "нет позиции нажатия у прилавка"
+        if math.dist(pos, origin) > 0.5:
+            return "персонаж отошёл от места нажатия"
+        return None
+
+    def client_order_ready(self, api, now, current):
+        """Limited fallback when the server removes the active kiosk without sending SHOP_FOOD."""
+        if (not self.story or not self.guide_position or self.counter_pickup is None
+                or not self.retry_accepted or not self.guide_close_sent or self.guide_reopened
+                or self.guide_id not in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
+                or now < self.next_try or now > self.next_try + MENU_TIMEOUT
+                or self.open or self.closed or self.unsafe or self.food_hint or self.food_notice_at is not None
+                or self.menu_events or self.menu_packets):
+            return False
+        generation = self.generation
+        pickups = api.getallpickups()
+        return (isinstance(pickups, dict) and self.counter_pickup not in pickups
+                and not self.counter_blocker(api, point(api.getbotposition()))
+                and (not current or current()) and self.generation == generation
+                and not self.menu_packets and not self.menu_events and not self.food_hint)
+
     def retry_menu(self, api, now, current=None):
         """Recover once at the original counter, including servers without a close echo."""
         if (self.menu_retried or self.open or self.closed or self.unsafe or self.food_notice_at is not None
@@ -373,14 +415,12 @@ class KioskRun:
             return None
         generation = self.generation
         pos = point(api.getbotposition())
-        if (not pos or not point(self.standing_at) or math.dist(pos, self.standing_at) > 0.5
-                or api.getbotsyncstate() != "onfoot" or api.getbottargetposition() is not None):
-            return None
+        reason = self.counter_blocker(api, pos)
+        if reason:
+            return "Киоск · " + reason
         if self.guide_position and self.guide_close_sent:
             # An observed guide after the context button ties this spot to the kiosk.
             # The game can remove the pickup and map icon as it opens that guide.
-            if api.getbotinterior() != 0 or math.dist(pos, self.guide_position) > 0.5:
-                return None
             button = CONTEXT_INTERACTION
         else:
             if (not self.guide_close_confirmed or self.last_pickup is None
@@ -416,11 +456,13 @@ class KioskRun:
             self.last_button = pickup_id
         self.last_request = f"{label} ID {pickup_id}, XYZ {tuple(round(v, 2) for v in pos)}"
         if self.send_request:
-            self.send_request(api, action, pickup_id)
+            result = self.send_request(api, action, pickup_id)
         elif action == "pickup":
-            api.SendPickup(pickup_id)
+            result = api.SendPickup(pickup_id)
         else:
-            api.pickup_interact(pickup_id)
+            result = api.pickup_interact(pickup_id)
+        if action == "interact_after_guide":
+            self.retry_accepted = result is not False
         return f"Киоск · {label} ID {pickup_id}, жду меню"
 
     def stop(self, api):
@@ -456,7 +498,7 @@ class KioskRun:
         self.remaining, self.last_progress = left, now
         return f"Бегу к киоску · {source}, {left:.1f} м"
 
-    def approach(self, api, icons, labels, checkpoint, ready, now):
+    def approach(self, api, icons, labels, checkpoint, ready, now, draws=None):
         pos = point(api.getbotposition())
         if not ready or not pos or api.getbotinterior() != 0 or api.getbotsyncstate() != "onfoot":
             self.stop(api)
@@ -539,6 +581,10 @@ class KioskRun:
             request = (action, pickup_id)
             if request in self.requests:
                 continue
+            if action == "interact" and pickup_id == CONTEXT_INTERACTION:
+                self.before_guide = frozenset(draws or ())
+                if pickup is not None and ("interact", pickup) in self.requests:
+                    self.counter_pickup = pickup
             return self.request(api, action, pickup_id, pos, now, pickup)
         if pickup is None:
             return "Киоск · меню не открылось, точка не распознана"

@@ -412,8 +412,9 @@ class StoryActions:
         if (not blocked and not pending_dialog and not run.open and not run.closed
                 and not hint and notice_at is None and "food_buy" not in self.sent
                 and "food_hint_draw" not in self.sent and not run.guide_close_confirmed
-                and (not run.guide_open or (run.story and food_guide))):
-            button = hint_button(api, draws)
+                and (not run.guide_open or food_guide)):
+            initial = run.before_guide if run.guide_open and food_guide and run.guide_position else None
+            button = hint_button(api, draws, before_guide=initial)
         if (blocked or pending_dialog or run.open or run.closed or hint or guide_pending or button is not None
                 or notice_at is not None or "food_buy" in self.sent):
             run.stop(api)
@@ -465,6 +466,15 @@ class StoryActions:
             retry = run.retry_menu(api, now, current) if ready else None
             if retry:
                 self.status = retry
+            elif (ready and self.config.get("food_max_cost", 100) is None
+                    and self.config.get("food_client_choice") == 8
+                    and run.client_order_ready(api, now, current)):
+                self._once("food_buy", lambda: self.send_food(api, 8),
+                           "Киоск · точка исчезла, пробую блюдо ID 8 без списка")
+            elif run.menu_retried and not run.retry_accepted:
+                self.status = "Киоск · движок не принял повторное нажатие"
+            elif run.menu_retried and not ready:
+                self.status = "Киоск · после повтора управление заблокировано"
             elif run.menu_retried:
                 self.status = ("Киоск · жду меню после повторного нажатия" if now < run.next_try else
                                "Киоск · после повторного нажатия меню не пришло, покупка не отправлена")
@@ -481,7 +491,7 @@ class StoryActions:
         elif self.sent & {"food_hint", "food_hint_draw"} and now < run.next_try:
             self.status = "Киоск · жду меню после подсказки"
         else:
-            self.status = run.approach(api, icons, labels, checkpoint, ready, now)
+            self.status = run.approach(api, icons, labels, checkpoint, ready, now, draws=draws)
         if self.sent & {"food_hint", "food_hint_draw"} and run.hint_at is None:
             run.hint_at = now
             run.next_try = max(run.next_try, now + 3)

@@ -279,6 +279,7 @@ class Analysis:
         with self.lock:
             window = self._window()
             return {"summary": self._summary(window), "kiosk": self.kiosk,
+                    "elapsed": int(self.clock() - self.start),
                     "guide": self.guide_packet, "hints": dict(self.hints),
                     "attempt": self.attempt, "result": self.result,
                     "events": list(self.events), "window": window,
@@ -295,18 +296,6 @@ def format_analysis(details, previous=False):
                 "После запуска подождите обновления статуса.")
     lines = (["Последний этап киоска"] if previous else []) + [view["summary"]]
     if view["kiosk"]:
-        if not previous and details.get("story_kiosk"):
-            status = details.get("story_action_status")
-            if isinstance(status, str) and status.startswith("Киоск · "):
-                lines.append(status[:180])
-            packets = (details.get("tutorial_transport") or {}).get("packets", {})
-            close = packets.get("kiosk_guide_87") or {}
-            if close.get("ack_at"):
-                lines.append("Доставка запроса закрытия подтверждена. Закрытие окна проверяется отдельно.")
-            elif close.get("transport_at"):
-                lines.append("Запрос закрытия передан в сеть, подтверждения доставки нет.")
-            elif close.get("queued_at"):
-                lines.append("Запрос закрытия в очереди движка.")
         lines.append(f"Интерфейс {KIOSK_GUIDE_INTERFACE} — " + ("получен" if view["guide"] else "не замечен"))
         for channel, state in view["hints"].items():
             lines.append(f"• {channel.capitalize()} — {state}")
@@ -325,4 +314,34 @@ def format_analysis(details, previous=False):
     if view["events"]:
         lines += ["", "Хронология · секунды от начала наблюдения"]
         lines += [f"+{when:.2f}  {event}" for when, event in view["events"]]
+    if view["kiosk"] and not previous and details.get("story_kiosk"):
+        guide = details.get("kiosk_guide") or {}
+        mode = guide.get("mode")
+        lines += ["", f"Киоск v3 · {view.get('elapsed', 0)} с"]
+        if mode in ("Level UP", "Авто"):
+            lines[-1] += " · " + mode
+            if guide.get("button"):
+                lines.append("Нижняя кнопка · попытка нажатия")
+            elif guide.get("sent"):
+                lines.append("Нижняя кнопка не найдена · запрос закрытия 87")
+            if not guide.get("bound") and not guide.get("confirmed"):
+                lines.append("Нет привязки подсказки к месту нажатия 18.")
+        elif view["guide"]:
+            lines.append("В процессе бота нет данных v3. Проверьте перезапуск.")
+        packets = (details.get("tutorial_transport") or {}).get("packets", {})
+        close = packets.get("kiosk_guide_87") or {}
+        if close.get("ack_at"):
+            lines.append("Доставка запроса закрытия подтверждена. Закрытие окна проверяется отдельно.")
+        elif close.get("transport_at"):
+            lines.append("Запрос закрытия передан в сеть, подтверждения доставки нет.")
+        elif close.get("queued_at"):
+            lines.append("Запрос закрытия в очереди движка.")
+        orders = [record for key, record in packets.items() if key.startswith("kiosk_food_")]
+        if orders:
+            order = orders[-1]
+            lines.append("Запрос еды · " + ("доставка подтверждена" if order.get("ack_at") else
+                         "передан в сеть" if order.get("transport_at") else "доставка не подтверждена"))
+        status = details.get("story_action_status")
+        if isinstance(status, str) and status.startswith("Киоск · "):
+            lines.append(status[:180])
     return "\n".join(lines)

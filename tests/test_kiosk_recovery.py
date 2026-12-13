@@ -122,6 +122,104 @@ class GuideRecovery(unittest.TestCase):
         self.api.setbotfood.assert_called_once_with(5)
         self.assertEqual(self.presses(), [2049, 18])
 
+    def at_counter(self, draws=None):
+        x, y, z = PATH[-1]
+        self.api.getallpickups.return_value = {2049: dict(x=x, y=y, z=z, model_id=19132, spawn_type=23)}
+        self.run_state.standing_at = None
+        for t in (6.98, 7.98, 11.98):
+            self.tick(t, draws=draws)
+        self.assertEqual(self.presses(), [2049, 18])
+        with patch("time.monotonic", return_value=12.07):
+            self.run_state.receive_guide({"o": 1, "id": 23})
+
+    def test_interface_title_new_bottom_button_and_existing_hud(self):
+        self.at_counter({1: ("", True)})
+        self.api.gettextdraw.side_effect = lambda i: dict(text="", x=320, y=417, selectable=True)
+        for t in (12.98, 13.98):
+            self.tick(t, draws={1: ("", True), 2: ("", True)})
+        self.api.sendClickTextdraw.assert_called_once_with(2)
+        self.api.close_interface.assert_not_called()
+
+    def test_preexisting_or_ambiguous_buttons_are_not_clicked(self):
+        for keys in ([1], [1, 2, 3]):
+            with self.subTest(keys=keys):
+                self.setUp()
+                self.at_counter({1: ("", True)})
+                self.api.gettextdraw.side_effect = lambda i: dict(text="", x=320, y=417, selectable=True)
+                self.tick(12.98, draws={i: ("", True) for i in keys})
+                self.api.sendClickTextdraw.assert_not_called()
+                self.api.close_interface.assert_called_once_with(87)
+
+    def test_uses_actual_press_position_without_old_map_target(self):
+        self.open_guide()
+        self.run_state.standing_at = None
+        self.tick(12.98)
+        self.tick(16)
+        self.assertEqual(self.presses(), [2049, 18, 18])
+
+    def test_tutorial_retries_but_does_not_order_without_menu(self):
+        self.run_state = KioskRun(story=False)
+        self.at_counter()
+        self.api.getallpickups.return_value = {}
+        for t in (12.98, 16, 20):
+            self.tick(t)
+        self.assertEqual(self.presses(), [2049, 18, 18])
+        self.api.setbotfood.assert_not_called()
+
+    def test_client_only_choice_is_bounded_and_cannot_duplicate(self):
+        self.at_counter()
+        self.api.getallpickups.return_value = {}
+        for t in (12.98, 16, 19.99):
+            self.tick(t)
+        self.api.setbotfood.assert_not_called()
+        self.tick(20)
+        self.run_state.receive(dict(o=1, items=[dict(id=42, price=580, name="Сосиска в тесте")]))
+        self.tick(21)
+        self.tick(30)
+        self.api.setbotfood.assert_called_once_with(8)
+
+    def test_client_only_choice_refused_without_matching_evidence(self):
+        for cause in ("still_present", "other_currency", "left_counter", "manual", "disabled",
+                      "limit", "rejected", "expired", "unparsed", "closed", "reopened", "frozen"):
+            with self.subTest(cause=cause):
+                self.setUp()
+                self.at_counter()
+                if cause != "still_present":
+                    self.api.getallpickups.return_value = {}
+                self.tick(12.98)
+                if cause == "rejected":
+                    self.api.pickup_interact.return_value = False
+                self.tick(16)
+                if cause == "other_currency":
+                    self.run_state.receive({"o": 1, "currency": "BC"})
+                elif cause == "left_counter":
+                    self.api.getbotposition.return_value = (1, 2, 3)
+                elif cause == "disabled":
+                    self.actions.config["food_client_choice"] = None
+                elif cause == "limit":
+                    self.actions.config["food_max_cost"] = 50
+                elif cause == "unparsed":
+                    self.run_state.menu_packets += 1
+                elif cause == "closed":
+                    self.run_state.receive({"c": 1})
+                elif cause == "reopened":
+                    self.run_state.receive_guide({"o": 1, "id": 23})
+                    self.tick(17)
+                self.tick(30 if cause == "expired" else 20, ready=cause != "frozen",
+                          current=lambda: cause != "manual")
+                self.api.setbotfood.assert_not_called()
+
+    def test_diagnostics_at_end_of_report(self):
+        analysis = Analysis()
+        analysis.quest(True)
+        analysis.begin("Ларёк", "interact", 18)
+        text = format_analysis(dict(rpc_analysis=analysis.snapshot(), story_kiosk="active",
+            kiosk_guide=dict(mode="Level UP", bound=True, sent=True, button=False),
+            story_action_status="Киоск · персонаж отошёл от места нажатия"))
+        self.assertGreater(text.index("Киоск v3"), text.index("Хронология"))
+        self.assertIn("Нижняя кнопка не найдена", text)
+        self.assertTrue(text.endswith("персонаж отошёл от места нажатия"))
+
     def test_status_separates_delivery_from_closing(self):
         analysis = Analysis()
         analysis.quest(True)

@@ -1373,6 +1373,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                        "story_kiosk": kiosk_summary,
                        "kiosk_target": kiosk_run.target_status if kiosk_run is not None else None,
                        "kiosk_guide": ({"id": kiosk_run.guide_id, "sent": kiosk_run.guide_close_sent,
+                                        "mode": "Level UP" if story_mode else "Авто",
+                                        "button": "food_hint_draw" in story_actions.sent,
+                                        "bound": bool(kiosk_run.guide_position),
                                         "confirmed": kiosk_run.guide_close_confirmed}
                                        if kiosk_run is not None and kiosk_run.guide_id is not None else None),
                        "last_interaction": last_interaction,
@@ -1674,7 +1677,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                    and (not story_mode or (story_started and world_seen and story_guard.allowed
                                                           and menus.stage == "kiosk")))
                         if enabled:
-                            kiosk_draws = dict(textdraws) if story_mode and textdraws else None
+                            kiosk_draws = dict(textdraws) if textdraws else None
                             inputs = (dict(map_icons), list(nearby_labels), checkpoint, frozen is False,
                                       bool(npc_keys or tutorial_npc))
                     # Movement and menu calls may synchronously emit another event.
@@ -1694,8 +1697,15 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             if line:
                                 with lock:
                                     tutorial_trace.append(line)
-                        elif current is not None and (manual or tutorial_walk_state == "manual_stage"):
-                            story_actions.status = "Киоск · ручное управление"
+                        elif current is not None and current is kiosk_run:
+                            if manual or tutorial_walk_state == "manual_stage" or manual_control_pending():
+                                story_actions.status = "Киоск · ручное управление"
+                            elif not bot.session.connected or story_disconnected:
+                                story_actions.status = "Киоск · нет соединения с игрой"
+                            elif auth_state not in ("authenticated", "submitted"):
+                                story_actions.status = "Киоск · жду входа в игру"
+                            else:
+                                story_actions.status = "Киоск · жду подтверждения этапа сюжета"
                     except Exception as exc:
                         story_actions.status = "Киоск · ошибка " + type(exc).__name__
                 if story_mode and not story_disconnected:
