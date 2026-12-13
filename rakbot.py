@@ -23,6 +23,7 @@ from story_guard import StoryGuard, skip_label
 from story_actions import StoryActions, foreman_answer, ITEM_TASKS, BUY_TASKS
 from story_interfaces import StoryMenus
 from story_transport import ENTER_CAR, StoryTransport
+from story_routes import RecordedRoute
 from story_kiosk import (FOOD_GUIDE_ID, GUIDE_CLOSE_PACKET, KIOSK_GUIDE_INTERFACE, KioskRun,
                          START as KIOSK_START, close_tutorial_guide, decode_food_rows)
 from story_gps import GPSFeed, DRIVE_TASKS, point as world_point
@@ -244,6 +245,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     story_guard = StoryGuard(allow_kiosk_start=mode == "existing") if story_mode else None
     story_actions = StoryActions.load(levelup_story=story_mode) if tutorial else None
     transport = StoryTransport() if story_mode else None
+    recording = RecordedRoute() if story_mode else None
     if tutorial:
         story_actions.order_file = profile.with_name("kiosk_order.pending")
     menus = StoryMenus() if story_mode else None
@@ -1633,6 +1635,41 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                 note("Пролог: ошибка подтверждения (" + type(exc).__name__ + ")")
                 manual = manual_control_pending()
                 routed = tutorial and update_approach(bot.api, auth_state, manual)
+                video_busy = False
+                if story_mode:
+                    with lock:
+                        video_stage = menus.stage if story_started and story_guard.allowed and world_seen else None
+                        live_road = story_gps_feed.race is not None
+                        video_ready = (video_stage is not None and not story_disconnected and not manual
+                                       and tutorial_walk_state != "manual_stage" and frozen is False
+                                       and not (tutorial_npc or npc_keys or menus.menu or spawn_options is not None)
+                                       and auth_state in ("authenticated", "submitted"))
+                    try:
+                        # Both stop and start may emit callbacks. Never hold the worker lock here.
+                        story_actions.gps.enter(bot.api, menus.stage)
+                        if live_road and bot.api.getbotsyncstate() in ("vehicle", "driver", "invehicle"):
+                            video_stage = None
+                        else:
+                            story_actions.gps.stop(bot.api)
+                        if video_ready and video_stage == "uniform":
+                            source = mine_adapter.bind(bot.api) if mine_adapter.matches(bot.api) else bot.api
+                            get_state = getattr(source, "get_story_mine_state", None)
+                            mine_state = get_state() if callable(get_state) else None
+                            if isinstance(mine_state, dict) and mine_state.get("phase") in ("timing", "digging", "success", "failed"):
+                                video_ready = False
+                        if video_ready and video_stage == "drive_style":
+                            get_style = getattr(bot.api, "get_story_styling_menu", None)
+                            style = get_style() if callable(get_style) else None
+                            if isinstance(style, dict) and style.get("open") is True:
+                                video_ready = False
+                        video_busy = recording.tick(
+                            bot.api, video_stage,
+                            video_ready and not story_actions.pending_dialog(bot.api.GetDialog())
+                            and not manual_control_pending() and video_stage == menus.stage,
+                            transport.car, hired="dialog" in story_actions.sent_by_stage.get("uniform", set()))
+                    except Exception as exc:
+                        video_busy = True
+                        recording.fail(bot.api, "ошибка движения " + type(exc).__name__)
                 if tutorial and manual:
                     # Manual control takes priority for this stage; no automatic retry.
                     with lock:
@@ -1659,7 +1696,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             tutorial_walk_state = "npc_answered"
                         point = None
                         source = "Checkpoint"
-                        if (not routed and kiosk_run is None and not tutorial_walk_attempted and not npc_keys and not npc
+                        if (not routed and not video_busy and kiosk_run is None and not tutorial_walk_attempted and not npc_keys and not npc
                                 and (not tutorial or not story_actions.pending_dialog(bot.api.GetDialog()))
                                 and not (story_mode and menus.stage == "parking")
                                 and not (story_mode and menus.stage in BUY_TASKS
@@ -1680,7 +1717,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                     source = "Место первого разговора"
                         if point == tutorial_last_point:
                             point = None
-                        interact = (tutorial and not respond and not npc_keys and not npc
+                        interact = (tutorial and not video_busy and not respond and not npc_keys and not npc
                                     and tutorial_walk_state in ("waiting_checkpoint", "walk_started")
                                     and (not routed or approach.ready)
                                     and frozen is False
@@ -1836,6 +1873,17 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                     lambda: menus.stage == action_stage and menus.story_guide == story_guide
                                     and close_tutorial_guide(action_api),
                                     "Закрытие сюжетной подсказки")
+                            elif video_busy and action_stage == video_stage:
+                                if recording.failed:
+                                    story_actions.status = recording.status
+                                elif recording.finish == "exit" and action_frozen is False:
+                                    action_note = transport.exit(story_actions, action_api)
+                                elif recording.finish in ("door", "interact") and can_walk:
+                                    label = "Дверь" if recording.finish == "door" else "Точка задания"
+                                    action_note = story_actions._once("route_interaction",
+                                        lambda: send_interaction(action_api, CONTEXT_INTERACTION, label), label)
+                                else:
+                                    story_actions.status = recording.status
                             elif action_stage == "parking" and can_walk:
                                 action_note = transport.parking(story_actions, action_api, slava_stand,
                                     action_checkpoint, action_icons,
@@ -2043,7 +2091,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                               or callable(getattr(bot.api, "get_story_mine_state", None))))
             moving = ((walker is not None and walker.walking) or approach.move_id is not None
                       or (kiosk_run is not None and kiosk_run.move_id is not None))
-            if story_mode and (kiosk_run is not None or story_actions.gps.owned or
+            if story_mode and (kiosk_run is not None or story_actions.gps.owned or recording.move_id is not None or
                                menus.stage in ENTER_CAR | {"parking", "approach", "return_first"}):
                 moving = True
             time.sleep(0.05 if mine_poll else 0.1 if moving else 1)
@@ -2055,7 +2103,11 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         return 1
     finally:
         if bot is not None:
-            bot.close()
+            try:
+                if recording is not None:
+                    recording.stop(bot.api)
+            finally:
+                bot.close()
 
 
 if __name__ == "__main__":

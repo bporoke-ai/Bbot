@@ -138,6 +138,9 @@ class StorySequence(unittest.TestCase):
     def test_worker_spawn_to_first_drive(self):
         self.replay_opening(missing_close=False)
 
+    def test_worker_drives_recording_without_race_checkpoints(self):
+        self.replay_opening(missing_close=False, road_markers=False)
+
     def test_worker_closes_both_kiosk_and_car_guides_reliably(self):
         self.replay_opening(missing_close=False, car_guide=True)
 
@@ -150,7 +153,7 @@ class StorySequence(unittest.TestCase):
     def test_worker_confirmed_kiosk_delivery_without_menu(self):
         self.replay_opening(missing_close=True, client_only=True, acknowledged=True)
 
-    def replay_opening(self, *, missing_close, client_only=False, acknowledged=False, car_guide=False):
+    def replay_opening(self, *, missing_close, client_only=False, acknowledged=False, car_guide=False, road_markers=True):
         events, callbacks, presses = [], {}, []
         def register(event, **kw):
             def bind(fn):
@@ -220,7 +223,9 @@ class StorySequence(unittest.TestCase):
         def board(key, seat_id):
             api.getbotsyncstate.return_value = "vehicle"
             quest(5)
-            callbacks["on_race_checkpoint"](api,0,(2752,-2420,21),(2755,-2418,21),2)
+            api.getbotvehicle.return_value = dict(vehicle_id=key, seat_id=seat_id)
+            if road_markers:
+                callbacks["on_race_checkpoint"](api,0,(2752,-2420,21),(2755,-2418,21),2)
             return True
         api.connect.side_effect = spawn
         api.MoveToCoord.side_effect = move
@@ -292,5 +297,10 @@ class StorySequence(unittest.TestCase):
         api.setbotfood.assert_called_once_with(8 if client_only else 42)
         api.setbotvehicle.assert_called_once_with(17,seat_id=0)
         self.assertIn(PATH[-1],[call.args for call in api.MoveToCoord.call_args_list])
+        if road_markers:
+            self.assertEqual(api.MoveToCoord.call_args.args, (2752, -2420, 21))
+        else:
+            from story_routes import routes
+            self.assertIn(list(api.MoveToCoord.call_args.args), routes()["drive_shop.vehicle"]["points"])
         self.assertEqual(api.send_npc_dialog_response.call_count,2)
         api.sendchat.assert_not_called()
