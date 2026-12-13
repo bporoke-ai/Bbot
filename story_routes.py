@@ -35,7 +35,7 @@ class RecordedRoute:
         self.stop(api)
         return True
 
-    def tick(self, api, stage, ready, car, *, hired=False):
+    def tick(self, api, stage, ready, car, *, hired=False, door_target=None):
         """Return True while the recording owns movement or its arrival action.
 
         A pause preserves the cursor. A new task or change of transport selects
@@ -72,6 +72,11 @@ class RecordedRoute:
 
         pos = point(api.getbotposition())
         points = leg["points"]
+        if door_target is not None:
+            points = points[:-1] + [door_target]
+            if self.finish and pos and math.dist(pos, door_target) > 0.25:
+                self.index = len(points) - 1
+                self.finish = None
         if not pos:
             self.stop(api)
             self.status = "Маршрут · жду координаты"
@@ -84,12 +89,14 @@ class RecordedRoute:
 
         if self.index is None:
             nearest = min(range(len(points)), key=lambda i: math.dist(pos, points[i]))
-            if (math.dist(pos, points[nearest]) > (12 if vehicle else 4)
+            # A server GPS stop may leave the player beside the recorded path.
+            entry = door_target is not None and nearest == len(points) - 1
+            if (math.dist(pos, points[nearest]) > (15 if entry else 12 if vehicle else 4)
                     or abs(pos[2] - points[nearest][2]) > (3 if vehicle else 1.6)):
                 return False  # Other spawn or interior. Leave live navigation available.
             self.index = nearest
         if self.move_id is not None:
-            distance = math.dist(pos, points[self.index])
+            distance = math.dist(pos, self.requested)
             if distance < self.best - 0.1:
                 self.best, self.progress = distance, self.clock()
             if self.clock() - self.progress > 6:
@@ -97,7 +104,9 @@ class RecordedRoute:
             if api.getbottargetposition() is not None:
                 return True
             self.move_id = None
-            if distance > (1.1 if vehicle else 0.45):
+            # A pickup may stream in while walking towards the recorded door.
+            # Check completion against the original command before realigning.
+            if distance > self.tolerance:
                 return self.fail(api, "движение прервано на точке " + str(self.index + 1))
         if api.getbottargetposition() is not None:
             self.status = "Маршрут · жду завершения текущего движения"
@@ -106,21 +115,25 @@ class RecordedRoute:
         while self.index < len(points):
             target = points[self.index]
             distance = math.dist(pos, target)
-            if distance > (1.1 if vehicle else 0.45):
+            last_step = door_target is not None and self.index == len(points) - 1
+            if distance > (0.25 if last_step else 1.1 if vehicle else 0.45):
                 break
             self.index += 1
         if self.index == len(points):
             self.finish = leg["finish"]
+            self.arrived_at = self.clock()
             self.status = "Маршрут · прибыл, жду действие игры"
             return self.finish != "handoff"
-        if (distance > (20 if vehicle else 5) or abs(pos[2] - target[2]) > (3.5 if vehicle else 1.8)):
+        if (distance > (20 if vehicle else 15 if last_step else 5) or abs(pos[2] - target[2]) > (3.5 if vehicle else 1.8)):
             return self.fail(api, "отклонение от пути, движение остановлено")
 
+        self.requested = target
+        self.tolerance = 0.25 if last_step else 1.1 if vehicle else 0.45
         self.best, self.progress = distance, self.clock()
         self.move_id = api.MoveToCoord(*target, mode=mode, randomization=0,
                                        coord_delay=1.1 if vehicle else 0.2,
                                        accel_time=0.25, brake_time=0.12,
-                                       completion_distance=0.4 if vehicle else 0.18,
+                                       completion_distance=0.10 if last_step else 0.4 if vehicle else 0.18,
                                        stop_on_dialog=True)
         if type(self.move_id) is not int:
             self.move_id = None

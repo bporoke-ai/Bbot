@@ -24,6 +24,7 @@ from story_actions import StoryActions, foreman_answer, ITEM_TASKS, BUY_TASKS
 from story_interfaces import StoryMenus
 from story_transport import ENTER_CAR, StoryTransport
 from story_routes import RecordedRoute
+from story_shop import SHOP_STAGES, ShopVisit
 from story_kiosk import (FOOD_GUIDE_ID, GUIDE_CLOSE_PACKET, KIOSK_GUIDE_INTERFACE, KioskRun,
                          START as KIOSK_START, close_tutorial_guide, decode_food_rows)
 from story_gps import GPSFeed, DRIVE_TASKS, point as world_point
@@ -246,6 +247,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     story_actions = StoryActions.load(levelup_story=story_mode) if tutorial else None
     transport = StoryTransport() if story_mode else None
     recording = RecordedRoute() if story_mode else None
+    shop_visit = None
     if tutorial:
         story_actions.order_file = profile.with_name("kiosk_order.pending")
     menus = StoryMenus() if story_mode else None
@@ -1421,6 +1423,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                        "story_progress": story_guard.snapshot() if story_mode else None,
                        "spawn_approach": approach_status,
                        "story_action_status": action_status,
+                       "story_engine": (transport.engine_error or transport.engine_status) if story_mode else None,
+                       "story_shop": shop_visit.snapshot() if shop_visit else None,
                        "story_kiosk": kiosk_summary,
                        "kiosk_version": 4 if kiosk_v4 else None,
                        "kiosk_target": kiosk_run.target_status if kiosk_run is not None else None,
@@ -1636,10 +1640,12 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 manual = manual_control_pending()
                 routed = tutorial and update_approach(bot.api, auth_state, manual)
                 video_busy = False
+                trip_status = door_target = None
                 if story_mode:
                     with lock:
                         video_stage = menus.stage if story_started and story_guard.allowed and world_seen else None
                         live_road = story_gps_feed.race is not None
+                        shop_goal = story_gps_feed.snapshot()["goal"] if video_stage == "drive_shop" else None
                         video_ready = (video_stage is not None and not story_disconnected and not manual
                                        and tutorial_walk_state != "manual_stage" and frozen is False
                                        and not (tutorial_npc or npc_keys or menus.menu or spawn_options is not None)
@@ -1647,8 +1653,23 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                     try:
                         # Both stop and start may emit callbacks. Never hold the worker lock here.
                         story_actions.gps.enter(bot.api, menus.stage)
-                        if live_road and bot.api.getbotsyncstate() in ("vehicle", "driver", "invehicle"):
-                            video_stage = None
+                        video_ready = (video_ready and not story_actions.pending_dialog(bot.api.GetDialog())
+                                       and not manual_control_pending() and video_stage == menus.stage)
+                        route_stage = video_stage
+                        if video_ready:
+                            trip_status = transport.first_engine(bot.api, video_stage)
+                            if video_stage in SHOP_STAGES and bot.api.getbotsyncstate() == "onfoot" and not trip_status:
+                                entrance = SHOP_STAGES[video_stage]
+                                shop_pos = world_point(bot.api.getbotposition())
+                                if shop_visit is None or shop_visit.entrance != entrance:
+                                    shop_visit = ShopVisit(entrance, position=shop_pos, goal=shop_goal)
+                                trip_status = shop_visit.prepare(bot.api, video_stage, shop_pos)
+                                if not shop_visit.inside:
+                                    # The task may change to "buy" before the position update.
+                                    route_stage = entrance
+                                    door_target = shop_visit.target
+                        if live_road and not trip_status and bot.api.getbotsyncstate() in ("vehicle", "driver", "invehicle"):
+                            route_stage = None
                         else:
                             story_actions.gps.stop(bot.api)
                         if video_ready and video_stage == "uniform":
@@ -1663,10 +1684,14 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             if isinstance(style, dict) and style.get("open") is True:
                                 video_ready = False
                         video_busy = recording.tick(
-                            bot.api, video_stage,
-                            video_ready and not story_actions.pending_dialog(bot.api.GetDialog())
-                            and not manual_control_pending() and video_stage == menus.stage,
-                            transport.car, hired="dialog" in story_actions.sent_by_stage.get("uniform", set()))
+                            bot.api, route_stage, video_ready and not trip_status and video_stage == menus.stage,
+                            transport.car, hired="dialog" in story_actions.sent_by_stage.get("uniform", set()),
+                            door_target=door_target)
+                        if door_target and not video_busy and not trip_status and video_ready:
+                            pos = world_point(bot.api.getbotposition())
+                            if pos:
+                                trip_status = f"24/7 · вне пути ко входу, до двери {math.dist(pos, door_target):.1f} м"
+                        video_busy = video_busy or bool(trip_status)
                     except Exception as exc:
                         video_busy = True
                         recording.fail(bot.api, "ошибка движения " + type(exc).__name__)
@@ -1874,16 +1899,29 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                     and close_tutorial_guide(action_api),
                                     "Закрытие сюжетной подсказки")
                             elif video_busy and action_stage == video_stage:
-                                if recording.failed:
+                                if trip_status:
+                                    story_actions.status = trip_status
+                                elif recording.failed:
                                     story_actions.status = recording.status
+                                elif recording.finish == "door" and door_target and can_walk:
+                                    story_actions.status = shop_visit.stand(action_api, send_interaction)
                                 elif recording.finish == "exit" and action_frozen is False:
                                     action_note = transport.exit(story_actions, action_api)
                                 elif recording.finish in ("door", "interact") and can_walk:
-                                    label = "Дверь" if recording.finish == "door" else "Точка задания"
+                                    label = {"exit_shop": "Выход из 24/7", "exit_second_shop": "Выход из 24/7",
+                                             "enter_mine": "Вход в шахту", "exit_mine": "Выход из шахты",
+                                             "uniform": "Рабочая форма", "deliver_ore": "Лента сдачи руды",
+                                             "quit_mine": "Прораб"}.get(action_stage, "Точка задания")
                                     action_note = story_actions._once("route_interaction",
                                         lambda: send_interaction(action_api, CONTEXT_INTERACTION, label), label)
+                                    elapsed = int(recording.clock() - recording.arrived_at)
+                                    if (elapsed >= 10 and action_note is None and "ошибка" not in story_actions.status
+                                            and "отклонён" not in story_actions.status):
+                                        story_actions.status = f"{label} · {elapsed} с без смены задания или позиции"
                                 else:
                                     story_actions.status = recording.status
+                            elif action_stage == "drive_shop" and (not video_ready or video_stage != action_stage):
+                                story_actions.status = "24/7 · жду разрешения на движение"
                             elif action_stage == "parking" and can_walk:
                                 action_note = transport.parking(story_actions, action_api, slava_stand,
                                     action_checkpoint, action_icons,
@@ -1892,21 +1930,13 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                                (action_stage == "drive_style" and live_menu is None)):
                                 action_note = transport.enter(story_actions, action_api, action_stage,
                                                               action_checkpoint, action_icons)
-                            elif (action_frozen is False and sync == "vehicle" and
+                            elif (action_frozen is False and sync in ("vehicle", "driver", "invehicle") and
                                   (action_stage in ("medkit_buy", "canister", "enter_mine")
                                    or (action_stage in ("drive_shop", "return_final")
                                        and transport.at_destination(action_api, action_gps,
                                            slava_stand if action_stage == "return_final" else None)))):
                                 story_actions.gps.stop(action_api)
                                 action_note = transport.exit(story_actions, action_api)
-                            elif can_walk and action_stage == "drive_shop" and transport.car:
-                                door = world_point(action_gps.get("goal"))
-                                pos = world_point(action_api.getbotposition())
-                                if (door and pos and 0.7 < math.dist(pos, door) <= 15
-                                        and abs(door[2] - pos[2]) < 3 and action_api.getbottargetposition() is None):
-                                    action_note = story_actions._once("shop_entry", lambda: action_api.MoveToCoord(
-                                        *door, mode="walk", completion_distance=0.3, randomization=0, stop_on_dialog=True),
-                                        "Подход ко входу в 24/7")
                             elif action_stage in ITEM_TASKS:
                                 action_note = story_actions.tick_inventory(action_api, action_stage, action_inventory, action_inventory is not None)
                             elif action_stage in BUY_TASKS:

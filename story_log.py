@@ -1,5 +1,36 @@
 """Read-only view of existing LevelUP worker snapshots."""
+import math
+from story_gps import point
 from transport_diagnostics import reliability_label
+
+
+def location_lines(details, stage):
+    character = details.get("character") or {}
+    pos = point(character.get("position"))
+    target = point(character.get("target"))
+    shop = details.get("story_shop") or {}
+    lines = []
+    if details.get("frozen") is True:
+        lines.append("Пауза · сервер заблокировал управление")
+    if details.get("story_engine") and stage in ("enter_first", "drive_shop", "medkit_buy"):
+        lines.append(clean(details["story_engine"]))
+    if shop and stage in ("drive_shop", "medkit_buy", "enter_shop", "repair_buy"):
+        if not shop.get("inside"):
+            door = point(shop.get("target"))
+            if door:
+                lines.append("Вход в 24/7 · " + coordinates(door, pos))
+            lines.append("Поиск у двери · " + clean(shop.get("scan")))
+        lines.extend("• " + clean(event, 140) for event in shop.get("events", [])[-5:])
+    if pos:
+        lines.append(f"Позиция · {coordinates(pos)} · интерьер {character.get('interior', '?')}")
+    if target:
+        lines.append("Цель движения · " + coordinates(target, pos))
+    return lines
+
+
+def coordinates(xyz, origin=None):
+    text = ", ".join(f"{v:.2f}" for v in xyz)
+    return text if not origin else f"{text} · осталось {math.dist(origin, xyz):.2f} м"
 
 
 def story_infos(shared):
@@ -46,6 +77,7 @@ def format_story_log(number, info, details, alive, compact=False):
         lines.append(("Причина: " if problem else "Действие: " if alive else "Последнее действие: ")
                      + clean(action, 65 if compact else 250))
     if not compact:
+        lines.extend(location_lines(details, p.get("stage_id")))
         if p.get("stage_id") == "kiosk":
             if details.get("story_kiosk"):
                 lines.append(clean(details["story_kiosk"], 190))

@@ -1,5 +1,6 @@
 """Parking and the assigned tutorial car. Never choose the nearest arbitrary vehicle."""
 import math
+import time
 
 from story_gps import point
 from story_kiosk import START
@@ -26,6 +27,40 @@ class StoryTransport:
     def __init__(self):
         self.before_call = None
         self.car = None
+        self.engine_sent_at = None
+        self.engine_status = None
+        self.engine_error = None
+
+    def first_engine(self, api, stage):
+        """Gate both GPS and recorded driving. /e toggles, so never retry blindly."""
+        if stage not in ("enter_first", "drive_shop"):
+            return None
+        if api.getbotsyncstate() not in ("vehicle", "driver", "invehicle"):
+            if self.engine_sent_at is None and (self.car or stage == "drive_shop"):
+                return "Двигатель · жду посадки за руль машины Дяди Славы"
+            return None
+        seat = api.getbotvehicle()
+        if not self.car or not isinstance(seat, dict) or seat.get("vehicle_id") != self.car[0]:
+            return "Двигатель · ID машины не совпадает с сюжетной"
+        if seat.get("seat_id") != 0:
+            return "Двигатель · персонаж не на месте водителя"
+        if self.engine_error:
+            return self.engine_error
+        if self.engine_sent_at is None:
+            if not api.session.connected:
+                return "Двигатель · нет соединения с игрой"
+            self.engine_sent_at = time.monotonic()
+            try:
+                if api.sendchat("/e") is False:
+                    raise ValueError("rejected")
+            except Exception as exc:
+                self.engine_error = "Двигатель · ошибка отправки /e · " + type(exc).__name__
+                return self.engine_error
+            self.engine_status = f"Машина ID {self.car[0]} · за рулём, команда /e отправлена"
+            return self.engine_status
+        if time.monotonic() - self.engine_sent_at < 1:
+            return "Двигатель · /e отправлена, жду перед выездом"
+        return None
 
     def parking(self, actions, api, stand, checkpoint, icons, interact):
         if "dialog" in actions.sent or "parking_button" in actions.sent:

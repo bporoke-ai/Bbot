@@ -141,6 +141,11 @@ class StorySequence(unittest.TestCase):
     def test_worker_drives_recording_without_race_checkpoints(self):
         self.replay_opening(missing_close=False, road_markers=False)
 
+    def test_worker_drives_stands_on_pickup_and_enters_shop(self):
+        for order in ("task_first", "position_first"):
+            with self.subTest(order=order):
+                self.replay_opening(missing_close=False, road_markers=False, visit=order)
+
     def test_worker_closes_both_kiosk_and_car_guides_reliably(self):
         self.replay_opening(missing_close=False, car_guide=True)
 
@@ -153,7 +158,7 @@ class StorySequence(unittest.TestCase):
     def test_worker_confirmed_kiosk_delivery_without_menu(self):
         self.replay_opening(missing_close=True, client_only=True, acknowledged=True)
 
-    def replay_opening(self, *, missing_close, client_only=False, acknowledged=False, car_guide=False, road_markers=True):
+    def replay_opening(self, *, missing_close, client_only=False, acknowledged=False, car_guide=False, road_markers=True, visit=None):
         events, callbacks, presses = [], {}, []
         def register(event, **kw):
             def bind(fn):
@@ -184,11 +189,15 @@ class StorySequence(unittest.TestCase):
             callbacks["on_spawn"](api)
             quest(0)
             return True
+        pickup_pos = (2311.02, -1911.65, 22.01)
         def move(*pos, **kwargs):
             api.getbotposition.return_value = pos
             if kwargs["mode"] == "vehicle":
-                events.append("driving")
-                raise End()
+                api.sendchat.assert_called_once_with("/e")
+                if events[-1] != "driving":
+                    events.append("driving")
+                if not visit:
+                    raise End()
             return 1
         def interact(key):
             if events[-1] == "kiosk":
@@ -220,13 +229,28 @@ class StorySequence(unittest.TestCase):
             api.getvehicle.return_value = car
             callbacks["on_checkpoint"](api,car["x"],car["y"],car["z"],2)
             return True
-        def board(key, seat_id):
+        def board(key, seat_id=0):
+            if key == 0:
+                events.append("exit")
+                api.getbotsyncstate.return_value = "onfoot"
+                api.getallpickups.return_value = {72: dict(zip("xyz", pickup_pos), model_id=1, spawn_type=1)}
+                return True
             api.getbotsyncstate.return_value = "vehicle"
             quest(5)
             api.getbotvehicle.return_value = dict(vehicle_id=key, seat_id=seat_id)
             if road_markers:
                 callbacks["on_race_checkpoint"](api,0,(2752,-2420,21),(2755,-2418,21),2)
             return True
+        transfer = []
+        def pickup(key):
+            self.assertEqual(api.getbotposition(), pickup_pos)
+            self.assertEqual(key, 72)
+            events.append("pickup")
+            transfer.append(now[0])
+            if visit == "task_first":
+                quest(6)
+        if visit:
+            api.SendPickup.side_effect = pickup
         api.connect.side_effect = spawn
         api.MoveToCoord.side_effect = move
         api.pickup_interact.side_effect = interact
@@ -249,7 +273,21 @@ class StorySequence(unittest.TestCase):
                 quest(2)
             if api.setbotfood.called and events[-1]=="menu":
                 quest(2)
-            if now[0]>135:
+            if transfer and "inside" not in events and now[0] - transfer[0] >= 1:
+                api.sendchat.assert_called_once_with("/e")
+                self.assertEqual(api.getbotposition(), pickup_pos)
+                api.getbotposition.return_value = (1545.65, 416.5, 1001.04)
+                api.getbotinterior.return_value = 3
+                api.getall3dtextlabels.return_value = {17: dict(text="Список товаров Введите /buy",
+                    attached_player_id=65535, attached_vehicle_id=65535, x=1547.58,y=415.02,z=1001.04)}
+                events.append("inside")
+            if transfer and visit == "position_first" and now[0] - transfer[0] >= 2 and "medkit_buy" not in events:
+                api.sendchat.assert_called_once_with("/e")
+                quest(6)
+            if visit and api.sendchat.call_count > 1:
+                events.append("counter")
+                raise End()
+            if now[0] > (195 if visit else 135):
                 raise End()
         class Offline:
             def __init__(self,*args,**kwargs):
@@ -279,9 +317,20 @@ class StorySequence(unittest.TestCase):
             except End:
                 pass
             details = json.loads((Path(tmp)/"status.json").read_text())
-            self.assertEqual(events,["approach","kiosk","order" if client_only else "menu","return_first","parking","enter_first",
-                                     "drive_shop","driving"], str((details["story_action_status"],details["failure"],
-                                                                  details["tutorial_trace"])))
+            expected = ["approach","kiosk","order" if client_only else "menu","return_first","parking","enter_first",
+                        "drive_shop","driving"]
+            if visit:
+                expected.extend(["exit", "pickup"])
+                expected.extend(["inside", "medkit_buy"] if visit == "position_first" else ["medkit_buy", "inside"])
+                expected.append("counter")
+            self.assertEqual(events, expected, str((details["story_action_status"], details["failure"],
+                                                   details["tutorial_trace"])))
+            if visit:
+                api.SendPickup.assert_called_once_with(72)
+                self.assertEqual(api.sendchat.call_args_list, [call("/e"), call("/buy")])
+                self.assertEqual(api.getbotposition(), (1547.58, 415.02, 1001.04))
+                self.assertTrue(details["story_shop"]["inside"])
+                return
         self.assertEqual(details["kiosk_version"], 4)
         if acknowledged:
             self.assertEqual([k for k,_ in presses], [2049,18])
@@ -303,4 +352,4 @@ class StorySequence(unittest.TestCase):
             from story_routes import routes
             self.assertIn(list(api.MoveToCoord.call_args.args), routes()["drive_shop.vehicle"]["points"])
         self.assertEqual(api.send_npc_dialog_response.call_count,2)
-        api.sendchat.assert_not_called()
+        api.sendchat.assert_called_once_with("/e")
