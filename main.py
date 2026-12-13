@@ -689,12 +689,14 @@ async def launch_accounts(update, context):
     shared["reg"] = ({"ip": ip, "port": port, "total": count, "created": 0, "with_id": 0, "failed": 0, "current": "—",
                       "started": time.strftime("%d.%m.%Y %H:%M:%S")} if register else None)
     if group:
+        shared.update(cbt_errors={}, cbt_registry_count=registry.count())
         await cbt_group_panel(update, context, shared["batch"], "Запуск начат. Нажмите «Обновить» после входа.")
     else:
         await show_screen(update, "🚀 Запуск начат. Следите за отдельным сообщением очереди или откройте статус.", reply_markup=menu())
     progress = await update.effective_chat.send_message(
         "📝 Регистрация\n\nПодготовка запуска\n\n" + reg_summary(shared["reg"]) if register else
-        "📡 Статус подключений\n\nПодготовка запуска\n\n" + batch_summary(shared),
+        "📡 Статус подключений\n\nПодготовка запуска\n\n" +
+        (cbt_group.summary(shared, read_status) if group else batch_summary(shared)),
         reply_markup=keyboard([[("⏹ Стоп регистрации", "reg:stop")]]) if register else None,
     )
     shared["launch_task"] = asyncio.create_task(
@@ -760,12 +762,20 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                   or len(accounts) > min(max_bots(), cbt_group.MAX_ONLINE)):
         raise ValueError("Некорректный режим группы ЗБТ-2")
 
+    if group:
+        shared.setdefault("cbt_errors", {})
+        shared.setdefault("batch_total", len(accounts))
+
     async def publish(header="Поочерёдный запуск", final=False):
         nonlocal previous
         reg = shared.get("reg")
         prefix = "🧪 CBT-2\n\n" if cbt2 else ""
-        text = prefix + (("📝 Регистрация\n\n" + header + "\n\n" + reg_summary(reg)) if reg else \
-            "📡 Статус подключений\n\n" + header + "\n\n" + batch_summary(shared))
+        if group:
+            text = prefix + header + "\n\n" + cbt_group.summary(shared, read_status)
+        elif reg:
+            text = prefix + "📝 Регистрация\n\n" + header + "\n\n" + reg_summary(reg)
+        else:
+            text = prefix + "📡 Статус подключений\n\n" + header + "\n\n" + batch_summary(shared)
         if text != previous:
             try:
                 markup = keyboard([[("⏹ Стоп регистрации", "reg:stop")]]) if shared.get("reg") and not final else None
@@ -806,20 +816,29 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                 process, status = await asyncio.to_thread(rakbot.launch, ip, port, nick, mode, password, proxy, tutorial, bool(reg), False, cbt2)
             except Exception as exc:
                 logging.getLogger(__name__).error("RakBot launch failed: %s", type(exc).__name__)
+                if group:
+                    shared["cbt_errors"][number] = "не удалось запустить процесс"
             else:
                 entry = {"process": process, "status": status, "nick": nick,
                          "endpoint": f"{ip}:{port}", "proxy": bool(proxy), "tutorial_enabled": tutorial,
                          "cbt_group": group}
                 entries[number] = entry
-                deadline = asyncio.get_running_loop().time() + 60
+                deadline = asyncio.get_running_loop().time() + (cbt_group.LOGIN_TIMEOUT if group else 60)
+                entered = False
                 while not shared["stop_launch"] and process.poll() is None:
-                    await publish(f"Подключение бота #{number} из {len(accounts)}")
                     state = read_state(entry)
                     details = read_status(entry)
                     if details.get("server_queue"):
-                        deadline = asyncio.get_running_loop().time() + 600
+                        if not group:
+                            deadline = asyncio.get_running_loop().time() + 600
                         await publish(f"Бот #{number} ожидает очередь сервера")
-                    if state in ("authenticated", "submitted"):
+                    else:
+                        await publish(f"Подключение бота #{number} из {len(accounts)}")
+                    if shared["stop_launch"]:
+                        break
+                    entered = (cbt_group.login_confirmed(dict(details, state=state)) if group
+                               else state in ("authenticated", "submitted"))
+                    if entered:
                         if reg:
                             saved = await record_registration(shared, entry, reg, nick, password, ip, port, publish)
                         break
@@ -833,6 +852,13 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                         await stop_process(entry)
                         break
                     await asyncio.sleep(1)
+                if group and not shared["stop_launch"]:
+                    if entered:
+                        await publish(f"Бот #{number} вошёл. Соединение оставлено активным.")
+                    else:
+                        shared["cbt_errors"][number] = (
+                            f"вход не подтверждён за {cbt_group.LOGIN_TIMEOUT} с"
+                            if entry.get("launch_timeout") else "подключение завершилось до входа")
             if reg and not saved and not shared["stop_launch"]:
                 reg["failed"] += 1
             if not shared["stop_launch"] and number < len(accounts):
@@ -1644,7 +1670,7 @@ async def cbt_group_panel(update, context, batch, note=""):
         await show_screen(update, "Группа уже сменилась. Откройте «Статус».", reply_markup=menu())
         return
     entries = bots(context)
-    lines = ["🧪 ЗБТ-2 · Группа онлайн"]
+    lines = ["🧪 ЗБТ-2 · Группа онлайн", cbt_group.summary(shared, read_status), ""]
     rows = []
     for number, entry in entries.items():
         lines.append(f"#{number} {entry['nick']} · " + cbt_group.describe(entry, read_status(entry)))

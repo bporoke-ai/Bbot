@@ -127,6 +127,55 @@ class GroupTests(unittest.IsolatedAsyncioTestCase):
         m.record_registration.assert_not_awaited()
         self.assertFalse(accounts)
 
+    def test_group_report_distinguishes_login_and_spawn(self):
+        entries = self.shared["bots"]
+        entries.update({i:self.entry(str(i)) for i in range(1, 4)})
+        entries[1]["status"].write_text('{"state":"authenticated","in_world":false}')
+        entries[2]["status"].write_text('{"state":"submitted","in_world":false}')
+        self.shared.update(batch_total=4, cbt_registry_count=7, cbt_errors={4:"ошибка"})
+        report = group.summary(self.shared, self.m.read_status)
+        for part in ("Запущено процессов · 3/4", "Вход подтверждён · 2/4", "В игре · 1/4",
+                     "Ошибок входа · 1", "#4 · ошибка", "accounts.json до запуска · 7"):
+            self.assertIn(part, report)
+        self.assertFalse(group.login_confirmed({"state":"authenticated", "server_queue":True}))
+        self.assertTrue(group.login_confirmed({"state":"submitted", "in_world":True}))
+
+    async def test_server_queue_has_a_deadline(self):
+        m = self.m
+        entry = self.entry("Test_Wait")
+        entry["status"].write_text('{"state":"submitted", "server_queue":true}')
+        clock = [0]
+        async def sleep(delay):
+            clock[0] += delay
+            if clock[0] > 121:
+                raise AssertionError("deadline exceeded")
+        async def launch(*args):
+            return entry["process"], entry["status"]
+        async def stop(item):
+            item["process"].poll.return_value = 1
+        m.stop_process = AsyncMock(side_effect=stop)
+        m.asyncio = NS(sleep=sleep, to_thread=launch, get_running_loop=lambda: NS(time=lambda: clock[0]))
+        m.resource_snapshot = Mock(return_value=None)
+        progress = NS(text="", edit_text=AsyncMock())
+        await m.run_batch(self.shared, [("Test_Wait",None)], group.HOST, group.PORT,
+                          "existing", progress, cbt2=True)
+        self.assertEqual(clock[0],120)
+        m.stop_process.assert_awaited_once()
+        final = progress.edit_text.await_args.args[0]
+        self.assertIn("вход не подтверждён за 120 с", final)
+        self.assertIn("В игре · 0/1", final)
+
+    async def test_launch_failure_does_not_print_sensitive_values(self):
+        m = self.m
+        m.resource_snapshot = Mock(return_value=None)
+        progress = NS(text="", edit_text=AsyncMock())
+        with patch.object(rakbot,"launch",side_effect=RuntimeError("sensitive-value")), self.assertLogs(level="ERROR") as logs:
+            await m.run_batch(self.shared, [("Test_Launch",None)], group.HOST, group.PORT,
+                              "existing", progress, cbt2=True)
+        final = progress.edit_text.await_args.args[0]
+        self.assertIn("#1 · не удалось запустить процесс", final)
+        self.assertNotIn("sensitive-value", final + str(logs.output))
+
     async def test_assign_stop_and_stale_buttons(self):
         m, ctx, u = self.m, self.ctx, self.update
         entries = self.shared["bots"]

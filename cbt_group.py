@@ -3,6 +3,7 @@ import math
 import re
 
 MAX_ONLINE = 4
+LOGIN_TIMEOUT = 120
 HOST = "80.66.82.19"
 PORT = 7030
 
@@ -79,3 +80,28 @@ def describe(entry, details):
     if result:
         text += "\n   " + str(result)[:120]
     return text
+
+
+def login_confirmed(details):
+    """Submitting a form is not by itself evidence that the account entered."""
+    return not details.get("server_queue") and (details.get("state") == "authenticated" or ready(details))
+
+
+def summary(shared, read_status):
+    """Owner-facing snapshot. No names, credentials or raw server responses."""
+    entries = shared.get("bots", {})
+    live = [read_status(e) for e in entries.values() if e["process"].poll() is None]
+    errors = shared.get("cbt_errors", {})
+    total = shared.get("batch_total", len(entries))
+    lines = [
+        f"Сервер · {HOST}:{PORT}",
+        f"Запущено процессов · {len(entries)}/{total}",
+        f"Вход подтверждён · {sum(login_confirmed(s) for s in live)}/{total}",
+        f"В игре · {sum(ready(s) for s in live)}/{total}",
+        f"Ошибок входа · {len(errors)}",
+    ]
+    if "cbt_registry_count" in shared:
+        lines.append(f"Всего записей в accounts.json до запуска · {shared['cbt_registry_count']}")
+    for number, reason in errors.items():
+        lines.append(f"#{number} · {reason}")
+    return "\n".join(lines)
