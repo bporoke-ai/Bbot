@@ -1,0 +1,5 @@
+.bbot/
+__pycache__/
+.env
+
+*.before_analysis

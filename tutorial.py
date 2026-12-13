@@ -1,18 +1,26 @@
 """Conservative tutorial decisions based on observed quest and NPC text."""
 import math
 import re
+from story_gps import point as xyz
+from slava_routes import APPROACH_TASK, ARRIVAL
 
 
 def normalize(text):
     return " ".join(re.sub(r"\{[0-9a-fA-F]{6,8}\}", "", str(text or "")).casefold().replace('"', "'").replace("«", "'").replace("»", "'").split())
 
 
-SLAVA_TASKS = {"подойти к дяде славе", "вернуться к дяде славе"}
+SLAVA_TASKS = {APPROACH_TASK, "вернуться к дяде славе"}
+KIOSK_TASK = "перекусить в уличном киоске"
 WALK_TASKS = SLAVA_TASKS | {
-    "перекусить в уличном киоске",
+    KIOSK_TASK,
     "подойти к парковке автомобилей",
     "войти в магазин '24/7'",
     "выйти из магазина '24/7'",
+    "выйти из магазина",
+    "купить аптечку",
+    "купить ремонтный набор",
+    "купить канистру с бензином",
+    "сдайте руду на ленту",
     "войти в шахту",
     "переодеться в рабочую форму",
     "уволиться с работы и сдать форму",
@@ -45,10 +53,26 @@ def walk_target(task, checkpoint, position, sync_state, frozen):
     return point
 
 
-def slava_marker(icons, labels):
+def is_slava_label(text):
+    return normalize(text) in {"дядя слава", "дядя слава подойдите для взаимодействия"}
+
+
+def slava_positions(labels):
+    for label in labels:
+        if isinstance(label, dict) and is_slava_label(label.get("text")):
+            pos = xyz(label.get("position"))
+            if pos is not None:
+                yield pos
+
+
+def slava_marker(icons, labels, position=None):
     """Find a unique server marker corroborated by the named NPC's 3D label."""
-    matches = [label["position"] for label in labels
-               if normalize(label["text"]) == "дядя слава подойдите для взаимодействия"]
+    matches = list(slava_positions(labels))
+    if position is not None:
+        if xyz(position) is None:
+            return None
+        matches = [point for point in matches if math.dist(position, point) <= 40
+                   and abs(position[2] - point[2]) <= 4]
     if len(matches) != 1:
         return None
     candidates = []
@@ -70,51 +94,51 @@ def slava_marker(icons, labels):
 def slava_map_target(task, icons, labels, position, sync_state, frozen):
     if normalize(task) not in SLAVA_TASKS:
         return None
-    match = slava_marker(icons, labels)
+    match = slava_marker(icons, labels, position)
     if match is None:
         return None
-    marker, label = match
-    # Test the marker itself on the first approach; preserve the return route.
-    target = marker if normalize(task) == "подойти к дяде славе" else (label[0], label[1], marker[2])
-    return walk_target(task, target, position, sync_state, frozen)
+    # Approach the same point used for the interaction radius. A floating
+    # name label can be over a metre away from the floor marker.
+    return walk_target(task, match[0], position, sync_state, frozen)
 
 
-def slava_interaction_ready(task, icons, labels, position):
+def slava_interaction_ready(task, icons, labels, position, route_goal=None, return_goal=None):
     """Conservative local readiness check, not a server interaction radius."""
-    if normalize(task) != "подойти к дяде славе":
+    if normalize(task) not in SLAVA_TASKS or xyz(position) is None:
         return False
-    match = slava_marker(icons, labels)
-    if match is None:
-        return False
-    point = match[0]
-    if not isinstance(position, (tuple, list)) or len(position) != 3:
-        return False
-    if not all(type(v) in (float, int) and math.isfinite(v) for v in position):
-        return False
-    return math.dist(position, point) <= 1.0
+    if (normalize(task) == "вернуться к дяде славе" and xyz(return_goal) is not None
+            and math.dist(position, return_goal) <= 1.0
+            and sum(math.dist(position, p) <= 3.0 for p in slava_positions(labels)) == 1):
+        return True
+    if route_goal is not None:
+        # A recorded standing point can substitute for the map icon, but
+        # never for an actual nearby named NPC or the first quest.
+        return (normalize(task) == APPROACH_TASK and xyz(route_goal) is not None
+                and math.dist(position, route_goal) <= ARRIVAL
+                and sum(math.dist(position, p) <= 3.0 for p in slava_positions(labels)) == 1)
+    match = slava_marker(icons, labels, position)
+    return match is not None and math.dist(position, match[0]) <= 1.0
 
 
-def kiosk_marker(task, icons, pickups):
-    """Match the observed kiosk marker with a unique live pickup."""
-    if normalize(task) != "перекусить в уличном киоске":
+def kiosk_marker(task, icons, pickups, position=None):
+    """Match the kiosk pickup on this spawn even if the icon is above the floor."""
+    if normalize(task) != KIOSK_TASK or (position is not None and xyz(position) is None):
         return None
+    markers = [xyz(m.get("position")) for m in icons.values()
+               if isinstance(m, dict) and m.get("type") == 85 and m.get("style") == 0]
     matches = []
-    for marker in icons.values():
-        if marker.get("type") != 85 or marker.get("style") != 0:
+    for pickup_id, pickup in pickups.items():
+        if type(pickup_id) is not int or pickup_id < 0 or not isinstance(pickup, dict):
             continue
-        point = marker.get("position")
-        if not isinstance(point, (tuple, list)) or len(point) != 3:
+        if pickup.get("model_id") != 19132 or pickup.get("spawn_type") != 23:
             continue
-        if not all(type(v) in (float, int) and math.isfinite(v) for v in point):
+        location = xyz(tuple(pickup.get(axis) for axis in ("x", "y", "z")))
+        if location is None or (position is not None and
+                (math.dist(position, location) > 40 or abs(position[2] - location[2]) > 4)):
             continue
-        for pickup_id, pickup in pickups.items():
-            if type(pickup_id) is not int or pickup_id < 0:
-                continue
-            if pickup.get("model_id") != 19132 or pickup.get("spawn_type") != 23:
-                continue
-            location = tuple(pickup.get(axis) for axis in ("x", "y", "z"))
-            if not all(type(v) in (float, int) and math.isfinite(v) for v in location):
-                continue
-            if math.dist(point, location) <= 0.05:
-                matches.append((pickup_id, tuple(point), location))
+        for marker in markers:
+            if (marker and math.dist(marker[:2], location[:2]) <= 1.5
+                    and abs(marker[2] - location[2]) <= 2):
+                matches.append((pickup_id, marker, location))
+                break
     return matches[0] if len(matches) == 1 else None

@@ -1,0 +1,14 @@
+{
+  "medkit": null,
+  "tutorial_case_id": null,
+  "routes": {},
+  "canister_item": null,
+  "repair_item": null,
+  "food_max_cost": 100,
+  "fuel_max_cost": 5000,
+  "mine_adapter": {
+    "enabled": false,
+    "server": null,
+    "interface_id": null
+  }
+}

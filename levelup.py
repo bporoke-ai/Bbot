@@ -51,7 +51,7 @@ class LevelUpWalker:
         return {"walks": self.walks, "last_walk": self.last_walk, "walking": self.walking,
                 "next_walk_in": None if left is None else round(left)}
 
-    def tick(self, api, in_world, ready, spawn_options=None):
+    def tick(self, api, in_world, ready, spawn_options=None, allow_walk=True):
         """Один шаг. Возвращает список заметок для журнала бота."""
         notes = []
         now = self.clock()
@@ -76,7 +76,7 @@ class LevelUpWalker:
                 notes.append("Level UP: ошибка выбора спавна (" + type(exc).__name__ + ")")
             return notes
 
-        if not in_world:
+        if not allow_walk or not in_world:
             self.next_walk = None
             return notes
 
