@@ -295,6 +295,18 @@ def format_analysis(details, previous=False):
                 "После запуска подождите обновления статуса.")
     lines = (["Последний этап киоска"] if previous else []) + [view["summary"]]
     if view["kiosk"]:
+        if not previous and details.get("story_kiosk"):
+            status = details.get("story_action_status")
+            if isinstance(status, str) and status.startswith("Киоск · "):
+                lines.append(status[:180])
+            packets = (details.get("tutorial_transport") or {}).get("packets", {})
+            close = packets.get("kiosk_guide_87") or {}
+            if close.get("ack_at"):
+                lines.append("Доставка запроса закрытия подтверждена. Закрытие окна проверяется отдельно.")
+            elif close.get("transport_at"):
+                lines.append("Запрос закрытия передан в сеть, подтверждения доставки нет.")
+            elif close.get("queued_at"):
+                lines.append("Запрос закрытия в очереди движка.")
         lines.append(f"Интерфейс {KIOSK_GUIDE_INTERFACE} — " + ("получен" if view["guide"] else "не замечен"))
         for channel, state in view["hints"].items():
             lines.append(f"• {channel.capitalize()} — {state}")

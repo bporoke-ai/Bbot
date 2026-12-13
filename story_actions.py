@@ -9,7 +9,7 @@ from pathlib import Path
 from story_guard import skip_label, task_key
 from story_gps import LiveGPSDriver
 from story_mine import MineController
-from story_kiosk import FOOD_GUIDE_ID, HINT_BUTTONS, KIOSK_GUIDE_INTERFACE, PRICE, food_choice, food_dialog_row, hint_button
+from story_kiosk import GUIDE_MENU_WAIT, FOOD_GUIDE_ID, HINT_BUTTONS, KIOSK_GUIDE_INTERFACE, PRICE, food_choice, food_dialog_row, hint_button
 from story_interfaces import MenuControls
 
 BUY_TASKS = {"medkit_buy": ("аптечка",),
@@ -280,8 +280,11 @@ class StoryActions:
         if key in self.sent:
             return None
         self.sent.add(key) # no repeated purchase even if outcome is uncertain
-        observer = getattr(self, "analysis", None) if key in ("food_hint", "food_hint_draw", "kiosk_guide_close") else None
         channel = "food_hint_dialog" if dialog_hint else key
+        if key == "kiosk_guide_reopened":
+            channel = "kiosk_guide_close"
+        observer = (getattr(self, "analysis", None) if channel in
+                    ("food_hint", "food_hint_draw", "food_hint_dialog", "kiosk_guide_close") else None)
         if observer is not None:
             observer.action(channel, "start")
         try:
@@ -402,11 +405,14 @@ class StoryActions:
         pending_dialog = self.pending_dialog(dialog)
         hint = run.food_hint
         notice_at = run.food_notice_at
-        guide_pending = run.guide_open and "kiosk_guide_close" not in self.sent
+        close_key = "kiosk_guide_reopened" if run.guide_reopened else "kiosk_guide_close"
+        guide_pending = run.guide_open and close_key not in self.sent
         food_guide = run.guide_id in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
         button = None
         if (not blocked and not pending_dialog and not run.open and not run.closed
-                and not hint and not run.guide_open and notice_at is None and "food_buy" not in self.sent):
+                and not hint and notice_at is None and "food_buy" not in self.sent
+                and "food_hint_draw" not in self.sent and not run.guide_close_confirmed
+                and (not run.guide_open or (run.story and food_guide))):
             button = hint_button(api, draws)
         if (blocked or pending_dialog or run.open or run.closed or hint or guide_pending or button is not None
                 or notice_at is not None or "food_buy" in self.sent):
@@ -445,16 +451,31 @@ class StoryActions:
             self._once("food_hint", lambda: api.send_notification_response(
                 notification_type=hint_type, notification_s=hint_id, button=button),
                 "Киоск · подсказка «Еда и голод»")
-        elif guide_pending:
-            self._once("kiosk_guide_close", lambda: run.dismiss_guide(api, now),
-                       f"Киоск · закрытие подсказки {KIOSK_GUIDE_INTERFACE}, ID {run.guide_id}")
-        elif button is not None and "food_hint_draw" not in self.sent:
+        elif button is not None:
             self._once("food_hint_draw", lambda: api.sendClickTextdraw(button),
                        "Киоск · нижняя кнопка «Еда и голод»")
+            run.next_try = now + GUIDE_MENU_WAIT
+        elif guide_pending:
+            if "food_hint_draw" in self.sent and now < run.next_try:
+                self.status = "Киоск · жду меню после нижней кнопки"
+            else:
+                self._once(close_key, lambda: run.dismiss_guide(api, now),
+                           f"Киоск · закрытие подсказки {KIOSK_GUIDE_INTERFACE}, ID {run.guide_id}")
         elif food_guide and (run.guide_close_sent or run.guide_close_confirmed):
-            retry = run.retry_menu(api, now) if ready else None
-            self.status = retry or ("Киоск · жду меню после подсказки" if now < run.next_try else
-                                    "Киоск · после подсказки меню ещё не пришло")
+            retry = run.retry_menu(api, now, current) if ready else None
+            if retry:
+                self.status = retry
+            elif run.menu_retried:
+                self.status = ("Киоск · жду меню после повторного нажатия" if now < run.next_try else
+                               "Киоск · после повторного нажатия меню не пришло, покупка не отправлена")
+            elif now < run.next_try:
+                self.status = "Киоск · жду меню после подсказки"
+            elif run.menu_packets != run.packets_before_guide:
+                self.status = "Киоск · пакет меню получен, жду распознавания"
+            elif not ready and run.guide_position:
+                self.status = "Киоск · жду разблокировки управления для повторного нажатия"
+            else:
+                self.status = "Киоск · после подсказки меню ещё не пришло"
         elif food_guide and run.guide_open:
             self.status = "Киоск · движок не отправил закрытие подсказки"
         elif self.sent & {"food_hint", "food_hint_draw"} and now < run.next_try:

@@ -136,7 +136,13 @@ class StorySequence(unittest.TestCase):
         api.setbotvehicle.assert_called_once_with(0)
 
     def test_worker_spawn_to_first_drive(self):
-        events, callbacks = [], {}
+        self.replay_opening(missing_close=False)
+
+    def test_worker_kiosk_loses_pickup_and_never_echoes_close(self):
+        self.replay_opening(missing_close=True)
+
+    def replay_opening(self, *, missing_close):
+        events, callbacks, presses = [], {}, []
         def register(event, **kw):
             def bind(fn):
                 callbacks[fn.__name__] = fn
@@ -156,6 +162,9 @@ class StorySequence(unittest.TestCase):
         class End(BaseException):
             pass
         def quest(index):
+            if missing_close and index == 1:
+                x, y, z = PATH[-1]
+                api.getallpickups.return_value = {2049: dict(x=x, y=y, z=z, model_id=19132, spawn_type=23)}
             events.append(MILESTONES[index]["id"])
             callbacks["on_quest"](api,MILESTONES[index]["task"])
         def spawn():
@@ -170,6 +179,15 @@ class StorySequence(unittest.TestCase):
             return 1
         def interact(key):
             if events[-1] == "kiosk":
+                presses.append((key, now[0]))
+                if missing_close:
+                    if key == 2049:
+                        return
+                    api.getallpickups.return_value = {}
+                    if api.close_interface.called:
+                        events.append("menu")
+                        callbacks["on_ui"](api,3,dict(o=1,items=FOOD))
+                        return
                 callbacks["on_ui"](api,87,dict(o=1,id=23,page=1))
             elif events[-1] == "parking":
                 api.GetDialog.return_value = PARK
@@ -199,7 +217,7 @@ class StorySequence(unittest.TestCase):
         now = [100.]
         def sleep(delay):
             now[0] += 0.25
-            if api.close_interface.called and not api.setbotfood.called:
+            if not missing_close and api.close_interface.called and not api.setbotfood.called:
                 events.append("menu")
                 callbacks["on_ui"](api,87,dict(c=1))
                 callbacks["on_ui"](api,3,dict(o=1,items=FOOD))
@@ -234,6 +252,10 @@ class StorySequence(unittest.TestCase):
             self.assertEqual(events,["approach","kiosk","menu","return_first","parking","enter_first",
                                      "drive_shop","driving"], str((details["story_action_status"],details["failure"],
                                                                   details["tutorial_trace"])))
+        if missing_close:
+            self.assertEqual([k for k,_ in presses], [2049,18,18])
+            self.assertGreaterEqual(presses[2][1] - presses[1][1], 3)
+            self.assertNotIn("закрытие подтверждено", str(details["previous_kiosk"]))
         api.close_interface.assert_called_once_with(87)
         api.setbotfood.assert_called_once_with(42)
         api.setbotvehicle.assert_called_once_with(17,seat_id=0)

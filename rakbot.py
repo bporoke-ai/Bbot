@@ -408,16 +408,19 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 mm_log("ЧАТ " + str(message))
             recent_text.append("Чат: " + clean(message))
 
+    def observe_food_offer(text):
+        if kiosk_run is not None:
+            kiosk_run.receive_food_notice(text)
+            if analysis is not None and kiosk_run.food_notice_at is not None:
+                analysis.offer_seen()
+
     @emitter.on("OnGameText", sync=True)
     def on_game_text(api, style, duration, text):
         with lock:
             recent_text.append("GameText: " + clean(text))
             if text:
                 interaction_reply.observe("game_text", style, "сообщение", clean(text)[:120], menu=False)
-            if kiosk_run is not None:
-                kiosk_run.receive_food_notice(text)
-                if analysis is not None and kiosk_run.food_notice_at is not None:
-                    analysis.offer_seen()
+            observe_food_offer(text)
 
     @emitter.on("onShowDialog", sync=True)
     def on_dialog(api, dialog_id, style, title, info, button1, button2):
@@ -442,6 +445,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     def on_textdraw(api, textdraw_id, info):
         with lock:
             textdraws[textdraw_id] = (clean(info.get("text")), bool(info.get("selectable")))
+            if story_mode:
+                observe_food_offer(info.get("text"))
             if info.get("selectable"):
                 interaction_reply.observe("textdraw", textdraw_id, "кнопка",
                                           clean(info.get("text") or "TextDraw")[:120])
@@ -451,6 +456,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         with lock:
             if textdraw_id in textdraws:
                 textdraws[textdraw_id] = (clean(text), textdraws[textdraw_id][1])
+                if story_mode:
+                    observe_food_offer(text)
 
     @emitter.on("onHideTextDraw", sync=True)
     def on_textdraw_hide(api, textdraw_id):
@@ -642,7 +649,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                     if (kiosk_run and kiosk_run.recorded and slava_stand is None
                             and task_key == "вернуться к дяде славе"):
                         slava_stand = KIOSK_START
-                    kiosk_run = KioskRun(slava_stand, send_kiosk_request) if task_key == KIOSK_TASK else None
+                    kiosk_run = KioskRun(slava_stand, send_kiosk_request, story=story_mode) if task_key == KIOSK_TASK else None
                     analysis.quest(kiosk_run is not None)
                 last_task_key = task_key
                 if task_key != APPROACH_TASK:
@@ -725,6 +732,11 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         if tutorial and data == {"t": 1}:
             transport_diagnostics.mark("cinematic_stop", "queued_at")
 
+    @emitter.on("onSendJSON", key=KIOSK_GUIDE_INTERFACE, sync=True)
+    def on_guide_queued(api, interface_id, data):
+        if kiosk_run is not None and data == {"c": 1}:
+            transport_diagnostics.mark("kiosk_guide_87", "queued_at")
+
     @emitter.on("onSendJSON", key=InterfaceID.SHOP_FOOD, sync=True)
     def on_food_queued(api, interface_id, data):
         if (kiosk_run is not None and isinstance(data, dict) and data.get("t") == 1
@@ -788,9 +800,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 kiosk_run.receive_notification(data)
             if (kiosk_run is not None and interface_id == InterfaceID.CALL_NOTIFICATION
                     and data.get("o") == 1):
-                kiosk_run.receive_food_notice(data.get("s"))
-                if kiosk_run.food_notice_at is not None:
-                    analysis.offer_seen()
+                observe_food_offer(data.get("s"))
             if kiosk_run is not None and interface_id == KIOSK_GUIDE_INTERFACE:
                 guide_event = kiosk_run.receive_guide(data)
                 if guide_event:
@@ -1677,7 +1687,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         last_kiosk_run = current if enabled else None
                         if enabled and current is kiosk_run:
                             line = story_actions.tick_kiosk(bot.api, current, *inputs, draws=kiosk_draws,
-                                current=lambda: current is kiosk_run and bot.session.connected and not manual_control_pending())
+                                current=lambda: current is kiosk_run and bot.session.connected
+                                and not story_disconnected and tutorial_walk_state != "manual_stage"
+                                and not manual_control_pending()
+                                and (not story_mode or (story_guard.allowed and menus.stage == "kiosk")))
                             if line:
                                 with lock:
                                     tutorial_trace.append(line)
