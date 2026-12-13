@@ -5,6 +5,7 @@ from threading import RLock
 
 from game_interaction import REPLY_WINDOW
 from story_kiosk import FOOD_GUIDE_ID, KIOSK_GUIDE_INTERFACE, TITLES
+from transport_diagnostics import reliability_label
 from tutorial import normalize
 
 GUIDE = "интерфейс " + str(KIOSK_GUIDE_INTERFACE)
@@ -332,6 +333,9 @@ def format_analysis(details, previous=False):
             lines.append("Получен пакет 87, данные подсказки пока не распознаны.")
         packets = (details.get("tutorial_transport") or {}).get("packets", {})
         close = packets.get("kiosk_guide_87") or {}
+        delivery = reliability_label(close.get("reliability"))
+        if delivery:
+            lines.append(f"Закрытие подсказки {KIOSK_GUIDE_INTERFACE} · тип доставки {delivery}")
         if close.get("ack_at"):
             lines.append("Доставка запроса закрытия подтверждена. Закрытие окна проверяется отдельно.")
         elif close.get("transport_at"):

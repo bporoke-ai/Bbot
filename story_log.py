@@ -1,4 +1,7 @@
 """Read-only view of existing LevelUP worker snapshots."""
+from transport_diagnostics import reliability_label
+
+
 def story_infos(shared):
     state = shared.get("levelup") or {}
     if not shared.get("batch") or state.get("batch") != shared["batch"]:
@@ -71,6 +74,10 @@ def format_story_log(number, info, details, alive, compact=False):
                     result = "поставлено в очередь"
                 else:
                     result = "передано движку, отправка не зафиксирована"
+                if method == "guide":
+                    delivery = reliability_label(request.get("reliability"))
+                    if delivery:
+                        result += " · " + delivery
                 lines.append(f"• {action} ID {pickup_id} · {result}")
             scan = details.get("pickup_scan") or {}
             if scan.get("state") == "ok":

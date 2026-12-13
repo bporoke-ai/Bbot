@@ -3,6 +3,13 @@ import time
 from threading import Lock
 
 
+def reliability_label(code):
+    """Format the sender's recorded value, including snapshots from older workers."""
+    if type(code) is not int:
+        return ""
+    return {2: "RELIABLE (2)", 3: "RELIABLE_ORDERED (3)"}.get(code, str(code))
+
+
 class TutorialTransportDiagnostics:
     def __init__(self):
         self.lock = Lock()

@@ -23,7 +23,8 @@ from story_guard import StoryGuard, skip_label
 from story_actions import StoryActions, foreman_answer, ITEM_TASKS, BUY_TASKS
 from story_interfaces import StoryMenus
 from story_transport import ENTER_CAR, StoryTransport
-from story_kiosk import FOOD_GUIDE_ID, KIOSK_GUIDE_INTERFACE, KioskRun, START as KIOSK_START, decode_food_rows
+from story_kiosk import (FOOD_GUIDE_ID, GUIDE_CLOSE_PACKET, KIOSK_GUIDE_INTERFACE, KioskRun,
+                         START as KIOSK_START, close_tutorial_guide, decode_food_rows)
 from story_gps import GPSFeed, DRIVE_TASKS, point as world_point
 from story_mine_adapter import MineAdapter
 from slava_routes import APPROACH_TASK, SpawnApproach
@@ -225,6 +226,15 @@ def kiosk_delivery_confirmed(diagnostics, pickup):
     packets = diagnostics.snapshot()["packets"]
     return all(packets.get(name, {}).get("ack_at") for name in (
         f"kiosk_interact_{pickup}", f"kiosk_interact_{CONTEXT_INTERACTION}", "kiosk_guide_87"))
+
+
+def configure_guide_delivery():
+    """Only the guide close skips ordering. Keep the usual UI priority and channel."""
+    from samp.constants import PacketReliability
+    from samp.sender import PACKET_DELIVERY
+
+    _, priority, channel = PACKET_DELIVERY["interface_sync"]
+    PACKET_DELIVERY[GUIDE_CLOSE_PACKET] = (PacketReliability.RELIABLE, priority, channel)
 
 
 def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False):
@@ -1498,6 +1508,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 report("connection_failed")
                 return 1
         if tutorial:
+            configure_guide_delivery()
             transport_diagnostics.attach(bot.session.protocol, {
                 PacketBuilder.rpc_build("picked_up_interact", CONTEXT_INTERACTION): "interaction",
                 build_json_packet(InterfaceID.CINEMATIC, {"t": 1}): "cinematic_stop",
@@ -1823,7 +1834,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             elif story_guide is not None and "story_guide" not in story_actions.sent:
                                 action_note = story_actions._once("story_guide",
                                     lambda: menus.stage == action_stage and menus.story_guide == story_guide
-                                    and action_api.close_interface(KIOSK_GUIDE_INTERFACE),
+                                    and close_tutorial_guide(action_api),
                                     "Закрытие сюжетной подсказки")
                             elif action_stage == "parking" and can_walk:
                                 action_note = transport.parking(story_actions, action_api, slava_stand,

@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 
 from story_actions import StoryActions, active_dialog, dialog_choice, named_inventory_item
 from story_interfaces import StoryMenus
-from story_kiosk import COUNTER_ROTATION, KIOSK_GUIDE_INTERFACE, KioskRun, PATH, START, decode_food_rows, kiosk_target
+from story_kiosk import COUNTER_ROTATION, GUIDE_CLOSE_PACKET, KioskRun, PATH, START, decode_food_rows, kiosk_target
 from tutorial import slava_map_target, slava_interaction_ready
 from story_log import format_story_log
 from story_guard import MILESTONES, StoryGuard
@@ -42,6 +42,10 @@ class KioskTests(unittest.TestCase):
         self.api.MoveToCoord.return_value = 5
         self.actions = StoryActions({"food_max_cost": 580, "food_client_choice": 8})
         self.run_state = KioskRun(START)
+
+    def assert_guide_sent_once(self):
+        self.api.session.send_json.assert_called_once_with(87, {"c": 1}, packet_name=GUIDE_CLOSE_PACKET)
+        self.api.close_interface.assert_not_called()
 
     def tick(self, **kw):
         return self.actions.tick_kiosk(self.api, self.run_state, {}, [], None, True, **kw)
@@ -204,15 +208,15 @@ class KioskTests(unittest.TestCase):
         self.api.setbotfood.assert_called_once_with(42)
 
     def test_guide_interface_is_closed_before_food_request(self):
-        self.api.close_interface.return_value = True
+        self.api.session.send_json.return_value = True
         self.run_state.receive_guide({"o": 1, "id": 29})
         self.tick()
-        self.api.close_interface.assert_called_once_with(KIOSK_GUIDE_INTERFACE)
+        self.assert_guide_sent_once()
         self.api.setbotfood.assert_not_called()
         self.run_state.receive_guide({"o": 1, "id": 29})
         self.run_state.receive({"o": 1, "items": FOOD})
         self.tick()
-        self.api.close_interface.assert_called_once_with(KIOSK_GUIDE_INTERFACE)
+        self.assert_guide_sent_once()
         self.api.setbotfood.assert_called_once_with(42)
 
     def receive_food_guide_after_button(self):
@@ -225,7 +229,7 @@ class KioskTests(unittest.TestCase):
         with patch("time.monotonic", return_value=0):
             self.run_state.receive_guide({"o": 1, "id": 23})
             self.tick()
-        self.api.close_interface.assert_called_once_with(87)
+        self.assert_guide_sent_once()
 
     def test_hand_opens_menu_after_closing_guide(self):
         self.api.getbotposition.return_value = PATH[-1]
@@ -235,14 +239,14 @@ class KioskTests(unittest.TestCase):
             self.tick()
             self.run_state.receive_guide({"o": 1, "id": 23})
             self.tick()
-        self.api.close_interface.assert_called_once_with(87)
+        self.assert_guide_sent_once()
         self.api.setbotfood.assert_not_called()
         with patch("time.monotonic", return_value=13):
             self.run_state.receive({"o": 1, "items": FOOD})
             self.tick()
             self.tick()
         self.api.pickup_interact.assert_called_once_with(18)
-        self.api.close_interface.assert_called_once_with(87)
+        self.assert_guide_sent_once()
         self.api.setbotfood.assert_called_once_with(42)
 
     def test_repeated_guide_does_not_send_a_second_close(self):
@@ -252,11 +256,11 @@ class KioskTests(unittest.TestCase):
         with patch("time.monotonic", return_value=13):
             self.run_state.receive_guide({"o": 1, "id": "23"})
             self.tick()
-        self.api.close_interface.assert_called_once_with(87)
+        self.assert_guide_sent_once()
         with patch("time.monotonic", return_value=15):
             self.tick()
             self.tick()
-        self.api.close_interface.assert_called_once_with(87)
+        self.assert_guide_sent_once()
         self.api.setbotfood.assert_not_called()
 
     def test_food_menu_received_before_worker_tick_takes_priority_over_guide(self):
@@ -266,7 +270,7 @@ class KioskTests(unittest.TestCase):
             self.run_state.receive({"o": 1, "items": FOOD})
             self.tick()
         self.api.setbotfood.assert_called_once_with(42)
-        self.api.close_interface.assert_not_called()
+        self.api.session.send_json.assert_not_called()
 
     def test_disappearing_pickup_after_food_guide_waits_without_another_press(self):
         self.receive_food_guide_after_button()
@@ -281,7 +285,7 @@ class KioskTests(unittest.TestCase):
             self.tick()
         self.api.pickup_interact.assert_not_called()
         self.api.setbotfood.assert_not_called()
-        self.api.close_interface.assert_called_once_with(87)
+        self.assert_guide_sent_once()
         self.assertIn("меню ещё не пришло", self.actions.status)
 
     def test_food_guide_prefers_actual_food_rows(self):
@@ -331,7 +335,7 @@ class KioskTests(unittest.TestCase):
         self.run_state.receive_guide({"o": 1, "id": 29})
         with patch("time.monotonic", return_value=3):
             self.actions.tick_kiosk(self.api, self.run_state, {}, [], checkpoint, False)
-        self.api.close_interface.assert_called_once_with(87)
+        self.assert_guide_sent_once()
         with patch("time.monotonic", return_value=5):
             self.actions.tick_kiosk(self.api, self.run_state, {}, [], checkpoint, True)
         self.api.pickup_interact.assert_called_once_with(2049)
@@ -340,7 +344,7 @@ class KioskTests(unittest.TestCase):
                 self.actions.tick_kiosk(self.api, self.run_state, {}, [], checkpoint, True)
         self.assertEqual([call.args for call in self.api.pickup_interact.call_args_list],
                          [(2049,), (2049,)])
-        self.api.close_interface.assert_called_once_with(87)
+        self.assert_guide_sent_once()
         self.api.SendPickup.assert_not_called()
         self.api.setbotfood.assert_not_called()
 
@@ -352,7 +356,7 @@ class KioskTests(unittest.TestCase):
         self.run_state.receive_guide({"o": 1, "id": 111})
         self.run_state.receive_guide({"c": 1})
         self.tick()
-        self.api.close_interface.assert_not_called()
+        self.api.session.send_json.assert_not_called()
 
     def test_late_live_pickup_after_unanswered_button(self):
         pos = (10, 5, 0)

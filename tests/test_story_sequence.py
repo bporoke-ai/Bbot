@@ -6,14 +6,14 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace as NS
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import rakbot
 from slava_routes import ROUTES
 from story_actions import StoryActions, dialog_choice
 from story_guard import MILESTONES
 from story_interfaces import StoryMenus
-from story_kiosk import KioskRun, PATH, START
+from story_kiosk import GUIDE_CLOSE_PACKET, KioskRun, PATH, START
 from story_transport import PARKING, StoryTransport
 
 IDS = NS(AUTH=38, PASSWORD=50, SPAWN_SELECT=50, NOTIFICATION=13, DIALOG_MENU=10,
@@ -138,6 +138,9 @@ class StorySequence(unittest.TestCase):
     def test_worker_spawn_to_first_drive(self):
         self.replay_opening(missing_close=False)
 
+    def test_worker_closes_both_kiosk_and_car_guides_reliably(self):
+        self.replay_opening(missing_close=False, car_guide=True)
+
     def test_worker_kiosk_loses_pickup_and_never_echoes_close(self):
         self.replay_opening(missing_close=True)
 
@@ -147,7 +150,7 @@ class StorySequence(unittest.TestCase):
     def test_worker_confirmed_kiosk_delivery_without_menu(self):
         self.replay_opening(missing_close=True, client_only=True, acknowledged=True)
 
-    def replay_opening(self, *, missing_close, client_only=False, acknowledged=False):
+    def replay_opening(self, *, missing_close, client_only=False, acknowledged=False, car_guide=False):
         events, callbacks, presses = [], {}, []
         def register(event, **kw):
             def bind(fn):
@@ -191,7 +194,7 @@ class StorySequence(unittest.TestCase):
                     if key == 2049:
                         return
                     api.getallpickups.return_value = {}
-                    if api.close_interface.called:
+                    if api.session.send_json.called:
                         if client_only:
                             return
                         events.append("menu")
@@ -207,6 +210,8 @@ class StorySequence(unittest.TestCase):
         def choose_car(**kw):
             api.GetDialog.return_value = None
             quest(4)
+            if car_guide:
+                callbacks["on_ui"](api, 87, {"o": 1, "id": 29})
             car = dict(vehicle_id=17,model_id=1,x=PARKING[0]+2,y=PARKING[1],z=PARKING[2])
             api.getallvehicles.return_value = {17:car}
             api.getvehicle.return_value = car
@@ -226,10 +231,10 @@ class StorySequence(unittest.TestCase):
         now = [100.]
         def sleep(delay):
             now[0] += 0.25
-            if acknowledged and api.close_interface.called:
+            if acknowledged and api.session.send_json.called:
                 for name in ("kiosk_interact_2049", "kiosk_interact_18", "kiosk_guide_87"):
                     diagnostics.mark(name, "ack_at")
-            if not missing_close and api.close_interface.called and not api.setbotfood.called:
+            if not missing_close and api.session.send_json.called and not api.setbotfood.called:
                 events.append("menu")
                 callbacks["on_ui"](api,87,dict(c=1))
                 callbacks["on_ui"](api,3,dict(o=1,items=FOOD))
@@ -249,8 +254,11 @@ class StorySequence(unittest.TestCase):
                 self.session.registration.status.return_value = {"state":"authenticated"}
             def close(self):
                 pass
+        delivery = {"interface_sync": (3, 2, 0)}
         modules = {"bot":NS(Bot=Offline),"core":NS(logger=Mock()),"logic.json_ui":NS(JsonUIConfig=Mock()),
             "logic.registration":NS(RegistrationConfig=Mock()),"logic.events":NS(emitter=NS(on=register)),
+            "samp.constants":NS(PacketReliability=NS(RELIABLE=2, RELIABLE_ORDERED=3)),
+            "samp.sender":NS(PACKET_DELIVERY=delivery),
             "samp.interfaces":NS(InterfaceID=IDS,build_json_packet=Mock()),
             "samp.packets":NS(PacketBuilder=Mock()),"samp.parsers":NS(RPC_PARSERS={}),
             "samp.sync":NS(PlayerSyncScheduler=Mock())}
@@ -276,7 +284,11 @@ class StorySequence(unittest.TestCase):
             self.assertEqual([k for k,_ in presses], [2049,18,18])
             self.assertGreaterEqual(presses[2][1] - presses[1][1], 3)
             self.assertNotIn("закрытие подтверждено", str(details["previous_kiosk"]))
-        api.close_interface.assert_called_once_with(87)
+        close = call(87, {"c": 1}, packet_name=GUIDE_CLOSE_PACKET)
+        self.assertEqual(api.session.send_json.call_args_list, [close, close] if car_guide else [close])
+        api.close_interface.assert_not_called()
+        self.assertEqual(delivery["interface_sync"], (3, 2, 0))
+        self.assertEqual(delivery[GUIDE_CLOSE_PACKET], (2, 2, 0))
         api.setbotfood.assert_called_once_with(8 if client_only else 42)
         api.setbotvehicle.assert_called_once_with(17,seat_id=0)
         self.assertIn(PATH[-1],[call.args for call in api.MoveToCoord.call_args_list])

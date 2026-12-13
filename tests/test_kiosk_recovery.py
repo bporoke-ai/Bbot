@@ -1,12 +1,13 @@
 """Replay the reported kiosk timings without a server or a Telegram account."""
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from rpc_analysis import Analysis, format_analysis
 from rakbot import kiosk_delivery_confirmed
 from transport_diagnostics import TutorialTransportDiagnostics
 from story_actions import StoryActions
-from story_kiosk import KioskRun, PATH
+from story_kiosk import GUIDE_CLOSE_PACKET, KioskRun, PATH
+from story_log import format_story_log
 
 
 class GuideRecovery(unittest.TestCase):
@@ -28,6 +29,10 @@ class GuideRecovery(unittest.TestCase):
         with patch("time.monotonic", return_value=12.07):
             run.receive_guide(dict(o=1, id=23))
 
+    def assert_guide_sent_once(self):
+        self.api.session.send_json.assert_called_once_with(87, {"c": 1}, packet_name=GUIDE_CLOSE_PACKET)
+        self.api.close_interface.assert_not_called()
+
     def tick(self, now, ready=True, **kw):
         with patch("time.monotonic", return_value=now):
             self.actions.tick_kiosk(self.api, self.run_state, {}, [], None, ready, **kw)
@@ -44,7 +49,7 @@ class GuideRecovery(unittest.TestCase):
             self.tick(t)
         self.assertFalse(self.run_state.guide_close_confirmed)
         self.assertEqual(self.presses(), [2049, 18, 18])
-        self.api.close_interface.assert_called_once_with(87)
+        self.assert_guide_sent_once()
         self.api.setbotfood.assert_not_called()
         self.assertIn("покупка не отправлена", self.actions.status)
         self.run_state.receive(dict(o=1,items=[dict(id=9,price=580,name="Сосиска в тесте")]))
@@ -80,7 +85,7 @@ class GuideRecovery(unittest.TestCase):
         self.api.setbotfood.assert_not_called()
 
     def test_no_retry_after_rejected_close(self):
-        self.api.close_interface.return_value = False
+        self.api.session.send_json.return_value = False
         self.open_guide()
         self.tick(12.98)
         self.tick(17)
@@ -106,7 +111,9 @@ class GuideRecovery(unittest.TestCase):
             self.run_state.receive_guide({"o":1, "id":"23"})
             self.tick(t)
         self.assertEqual(self.presses(), [2049, 18, 18])
-        self.assertEqual(self.api.close_interface.call_count, 2)
+        self.assertEqual(self.api.session.send_json.call_args_list,
+                         [call(87, {"c": 1}, packet_name=GUIDE_CLOSE_PACKET)] * 2)
+        self.api.close_interface.assert_not_called()
         self.api.setbotfood.assert_not_called()
 
     def test_live_bottom_button_with_interface_87(self):
@@ -117,7 +124,7 @@ class GuideRecovery(unittest.TestCase):
         self.tick(12.98,draws=draws)
         self.tick(14,draws=draws)
         self.api.sendClickTextdraw.assert_called_once_with(2)
-        self.api.close_interface.assert_not_called()
+        self.api.session.send_json.assert_not_called()
         self.run_state.receive_guide({"c":1})
         self.run_state.receive({"o":1,"items":[dict(id=5,name="Хот-дог",price=120)]})
         self.tick(17)
@@ -140,7 +147,7 @@ class GuideRecovery(unittest.TestCase):
         for t in (12.98, 13.98):
             self.tick(t, draws={1: ("", True), 2: ("", True)})
         self.api.sendClickTextdraw.assert_called_once_with(2)
-        self.api.close_interface.assert_not_called()
+        self.api.session.send_json.assert_not_called()
 
     def test_preexisting_or_ambiguous_buttons_are_not_clicked(self):
         for keys in ([1], [1, 2, 3]):
@@ -150,7 +157,7 @@ class GuideRecovery(unittest.TestCase):
                 self.api.gettextdraw.side_effect = lambda i: dict(text="", x=320, y=417, selectable=True)
                 self.tick(12.98, draws={i: ("", True) for i in keys})
                 self.api.sendClickTextdraw.assert_not_called()
-                self.api.close_interface.assert_called_once_with(87)
+                self.assert_guide_sent_once()
 
     def test_uses_actual_press_position_without_old_map_target(self):
         self.open_guide()
@@ -293,3 +300,25 @@ class GuideRecovery(unittest.TestCase):
         self.assertIn("Доставка запроса",text)
         self.assertIn("после повторного нажатия",text)
         self.assertNotIn("закрытие подтверждено",text)
+
+    def test_reports_show_only_the_recorded_guide_delivery(self):
+        analysis = Analysis()
+        analysis.quest(True)
+        trace = TutorialTransportDiagnostics()
+        protocol = Mock()
+        trace.attach(protocol, {b"close": "kiosk_guide_87"})
+        trace.mark("kiosk_guide_87", "queued_at")
+        details = dict(rpc_analysis=analysis.snapshot(), kiosk_version=4,
+                       story_progress={"stage_id": "kiosk"})
+        for code, expected in ((None, ""), (2, "RELIABLE (2)"), (3, "RELIABLE_ORDERED (3)")):
+            with self.subTest(reliability=code):
+                if code is not None:
+                    protocol.on_send_packet(b"data", {"entries": [
+                        {"original_payload": b"close", "message_number": code, "reliability": code}]})
+                details["tutorial_transport"] = trace.snapshot()
+                for report in (format_analysis(details), format_story_log(1, {}, details, True)):
+                    if expected:
+                        self.assertIn(expected, report)
+                    else:
+                        self.assertNotIn("RELIABLE", report)
+                    self.assertNotIn("доставка подтверждена", report)

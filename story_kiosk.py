@@ -16,6 +16,7 @@ COUNTER_ARRIVAL = 0.15
 PICKUP_ALIGNMENT = 0.8
 # Observed at the kiosk step with {"o": 1, "id": ...}. The video shows a guide here.
 KIOSK_GUIDE_INTERFACE = 87
+GUIDE_CLOSE_PACKET = "interface_tutorial_guide_close"
 FOOD_GUIDE_ID = 23
 GUIDE_MENU_WAIT = 3.0
 GUIDE_ID = re.compile(r"[A-Za-z0-9_.-]{1,48}")
@@ -31,6 +32,11 @@ HINT_BUTTONS = {"понятно", "хорошо", "далее", "закрыть"
 RUBLES = r"(?:₽|р\.?|руб(?:\.|лей|ля)?)"
 PRICE = re.compile(r"(\d{1,8})\s*" + RUBLES + r"?")
 ROW = re.compile(r"(?:\d+[.)]\s*)?(" + "|".join(FOODS) + r")\s+(?:[-–—]\s*)?(\d{1,8})\s*" + RUBLES + r"?")
+
+
+def close_tutorial_guide(api):
+    """Use the guide's delivery rule while retaining PyRakBR's onSendJSON callback."""
+    return api.session.send_json(KIOSK_GUIDE_INTERFACE, {"c": 1}, packet_name=GUIDE_CLOSE_PACKET)
 
 
 def food_choice(rows, cap):
@@ -369,7 +375,7 @@ class KioskRun:
     def dismiss_guide(self, api, now):
         if not self.guide_open or self.open or self.closed or self.food_notice_at is not None:
             return False
-        result = api.close_interface(KIOSK_GUIDE_INTERFACE)
+        result = close_tutorial_guide(api)
         if result is not False:
             self.next_try = now + GUIDE_MENU_WAIT
             self.retry_after_guide = self.guide_id not in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))

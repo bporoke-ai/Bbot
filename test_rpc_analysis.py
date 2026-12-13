@@ -13,7 +13,7 @@ from unittest.mock import Mock, AsyncMock, patch
 
 from rpc_analysis import Analysis, format_analysis, GUIDE, NOTICE, DIALOG
 from story_actions import StoryActions
-from story_kiosk import KioskRun, FOOD_GUIDE_ID, KIOSK_GUIDE_INTERFACE as GI
+from story_kiosk import KioskRun, FOOD_GUIDE_ID, GUIDE_CLOSE_PACKET, KIOSK_GUIDE_INTERFACE as GI
 from tutorial import KIOSK_TASK
 
 ROOT = Path(__file__).resolve().parent
@@ -51,7 +51,7 @@ class AnalysisTests(unittest.TestCase):
     def test_guide_and_menu(self):
         self.ui(GI, o=1, id=FOOD_GUIDE_ID)
         self.tick()
-        self.api.close_interface.assert_called_once_with(GI)
+        self.api.session.send_json.assert_called_once_with(GI, {"c": 1}, packet_name=GUIDE_CLOSE_PACKET)
         self.assertNotIn("закрытие подтверждено", self.show())
         self.ui(GI, c=1)
         self.assertEqual(self.a.hints[GUIDE], "закрытие подтверждено")
@@ -97,14 +97,14 @@ class AnalysisTests(unittest.TestCase):
 
     def test_rejected(self):
         self.ui(GI, o=1, id=FOOD_GUIDE_ID)
-        self.api.close_interface.return_value = False
+        self.api.session.send_json.return_value = False
         self.tick()
         self.assertEqual(self.a.hints[GUIDE], "ошибка запроса закрытия")
         self.assertFalse(self.run.guide_close_sent)
 
     def test_synchronous_close(self):
         self.ui(GI, o=1, id=FOOD_GUIDE_ID)
-        self.api.close_interface.side_effect = lambda x: self.ui(x, c=1)
+        self.api.session.send_json.side_effect = lambda ui, data, **kw: self.ui(ui, **data)
         self.tick()
         self.assertEqual(self.a.hints[GUIDE], "закрытие подтверждено")
 
