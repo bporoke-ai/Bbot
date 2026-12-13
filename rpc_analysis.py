@@ -73,7 +73,7 @@ class Analysis:
             self.rpc_counts.clear()
             self.extra = 0
             self.wire.clear()
-            label = source if source in ("Ларёк", "Дядя Слава", "Управление") else "Игра"
+            label = source if source in ("Ларёк", "Дядя Слава", "Управление", "Парковка") else "Игра"
             kind = "Pickup" if method == "pickup" else "Interaction"
             dest = number(target)
             self._log(f"№{self.attempt} · {label} · {kind} {dest if dest is not None else '—'}")
@@ -136,6 +136,10 @@ class Analysis:
                 kind = GUIDE
             elif key == "food_hint":
                 kind = NOTICE
+            elif key == "food_hint_draw":
+                kind = "нижняя кнопка «Еда и голод»"
+                if state == "start":
+                    self._hint(kind, "открыта")
             elif key == "food_hint_dialog":
                 kind = DIALOG
             else:
@@ -208,7 +212,7 @@ class Analysis:
                 self.guide_packet = True
                 if closed and run.guide_close_confirmed:
                     self._close(GUIDE)
-                elif opened and run.guide_open and set(data) == {"o", "id"} and data.get("id") == run.guide_id:
+                elif opened and run.guide_open and data.get("id") == run.guide_id:
                     food = run.guide_id in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
                     self._hint(GUIDE, "подсказка о еде открыта" if food else "другая подсказка открыта")
             elif ui == ids.NOTIFICATION:

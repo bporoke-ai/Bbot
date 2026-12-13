@@ -35,7 +35,7 @@ ROW = re.compile(r"(?:\d+[.)]\s*)?(" + "|".join(FOODS) + r")\s+(?:[-–—]\s*)?
 
 def food_choice(rows, cap):
     """Prefer the recorded dish, otherwise the cheapest available solid food."""
-    if type(cap) is not int or cap <= 0 or not isinstance(rows, list):
+    if not isinstance(rows, list) or (cap is not None and (type(cap) is not int or cap <= 0)):
         return None
     options, seen, duplicates = [], set(), set()
     for row in rows:
@@ -53,7 +53,7 @@ def food_choice(rows, cap):
             match = PRICE.fullmatch(normalize(price))
             price = int(match[1]) if match else None
         if (row.get("currency") != "RUB_GAME" or name not in FOODS
-                or type(price) is not int or not 0 < price <= cap
+                or type(price) is not int or price <= 0 or (cap is not None and price > cap)
                 or row.get("disabled") or row.get("premium") or row.get("donate")
                 or not row.get("available", True) or not row.get("enabled", True)
                 or row.get("item_id", item_id) != item_id):
@@ -114,6 +114,32 @@ def decode_food_rows(payload):
     if not isinstance(rows, list) or not rows or not all(isinstance(row, dict) for row in rows):
         return None
     return rows
+
+
+def hint_button(api, draws):
+    """Only a live food guide can authorize its bottom-centre TextDraw."""
+    if not draws:
+        return None
+    title = [i for i, (text, _) in draws.items() if normalize(text) == "еда и голод"]
+    if len(title) != 1:
+        return None
+    header = api.gettextdraw(title[0])
+    if not isinstance(header, dict) or normalize(header.get("text")) != "еда и голод":
+        return None
+    matches = []
+    for key, (label, selectable) in draws.items():
+        name = normalize(label).rstrip(".!")
+        if not selectable or name not in HINT_BUTTONS | {""}:
+            continue
+        live = api.gettextdraw(key)
+        if not isinstance(live, dict) or not live.get("selectable"):
+            continue
+        x, y = live.get("x"), live.get("y")
+        if (normalize(live.get("text")).rstrip(".!") == name
+                and type(x) in (float, int) and type(y) in (float, int)
+                and 240 <= x <= 400 and 300 <= y <= 448):
+            matches.append(key)
+    return matches[0] if len(matches) == 1 else None
 
 
 def near(pos, target):
@@ -209,7 +235,7 @@ class KioskRun:
         self.standing_at = None
         self.standing_since = 0.0
         self.recorded = bool(self.previous and math.dist(START, self.previous) <= 3)
-        self.buy_at = None
+        self.hint_at = self.buy_at = None
         self.unsafe = False
         self.generation = 0
         self.status = "Ищу киоск рядом со спавном"
@@ -274,7 +300,8 @@ class KioskRun:
         self.receive_food_notice(data.get("i"))
         text = normalize(data.get("i"))
         args = (data.get("t"), data.get("s"), data.get("b"))
-        if ("еда и голод" in text and "инвентар" in text
+        if (("еда и голод" in text or normalize(data.get("title")) == "еда и голод")
+                and ("инвентар" in text or text.rstrip(".!") == "еда и голод")
                 and normalize(data.get("k")).rstrip(".!") in HINT_BUTTONS
                 and all(type(value) is int and value >= 0 for value in args)):
             self.food_hint = args
@@ -294,7 +321,9 @@ class KioskRun:
             self.guide_close_confirmed = True
             self.generation += 1
             return f"Киоск · игра закрыла подсказку {KIOSK_GUIDE_INTERFACE}"
-        if data.get("o") != 1 or set(data) != {"o", "id"}:
+        if data.get("o") != 1 or "id" not in data:
+            return None
+        if set(data) != {"o", "id"} and data["id"] not in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID)):
             return None
         guide_id = data["id"]
         if not (type(guide_id) is int and 0 <= guide_id <= 2**31 - 1
@@ -317,6 +346,24 @@ class KioskRun:
             self.retry_after_guide = self.guide_id not in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
             self.guide_close_sent = True
         return result
+
+    def retry_menu(self, api, now):
+        """One more press only at the same live pickup after an acknowledged close."""
+        if (not self.guide_close_confirmed or self.open or self.closed or self.food_notice_at is not None
+                or self.menu_packets or now < self.next_try or self.last_pickup is None
+                or self.last_button not in (self.last_pickup, CONTEXT_INTERACTION)
+                or len(self.requests) >= MAX_REQUESTS
+                or ("interact_after_guide", self.last_button) in self.requests):
+            return None
+        pos = point(api.getbotposition())
+        pickup = api.getallpickups().get(self.last_pickup)
+        if not pos or not isinstance(pickup, dict) or not point(self.standing_at):
+            return None
+        location = point([pickup.get(k) for k in ("x","y","z")])
+        if (not location or math.dist(pos, location) > 1.5 or math.dist(pos, self.standing_at) > 0.5
+                or api.getbotsyncstate() != "onfoot" or api.getbottargetposition() is not None):
+            return None
+        return self.request(api, "interact_after_guide", self.last_button, pos, now)
 
     def request(self, api, action, pickup_id, pos, now, pickup=None):
         self.requests.add((action, pickup_id))

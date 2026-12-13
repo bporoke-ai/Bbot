@@ -9,7 +9,7 @@ from pathlib import Path
 from story_guard import skip_label, task_key
 from story_gps import LiveGPSDriver
 from story_mine import MineController
-from story_kiosk import FOOD_GUIDE_ID, HINT_BUTTONS, KIOSK_GUIDE_INTERFACE, PRICE, food_choice, food_dialog_row
+from story_kiosk import FOOD_GUIDE_ID, HINT_BUTTONS, KIOSK_GUIDE_INTERFACE, PRICE, food_choice, food_dialog_row, hint_button
 from story_interfaces import MenuControls
 
 BUY_TASKS = {"medkit_buy": ("аптечка",),
@@ -125,6 +125,12 @@ def dialog_choice(stage, dialog, food_max_cost=100):
             return {"r": 1, "i": ""}
         row = food_dialog_row(title, body, style, first, food_max_cost)
         return {"r": 1, "l": row} if row is not None else None
+    if (stage == "parking" and title == "вызов транспорта" and first == "выбрать"
+            and style in (2, 4, 5)):
+        rows = body.splitlines()[int(style == 5):]
+        options = [i for i, row in enumerate(rows) if re.fullmatch(
+            r"(?:\d+[.)]? )?ласточка дяди славы бесплатно вызвать", clean(row))]
+        return {"r": 1, "l": options[0]} if len(options) == 1 else None
     if stage in BUY_TASKS and title == SHOP_TITLE and first == "купить" and style in (2,4,5):
         rows = body.replace("\r\n","\n").split("\n")
         if style == 5:
@@ -244,10 +250,17 @@ class StoryActions:
         self.disconnected = False
 
     @classmethod
-    def load(cls):
+    def load(cls, *, levelup_story=False):
         try:
             config = json.loads(Path(__file__).with_name("story_action_config.json").read_text(encoding="utf-8"))
-            return cls(config if isinstance(config,dict) else {})
+            if not isinstance(config, dict):
+                return cls()
+            kiosk = config.get("levelup_kiosk")
+            if levelup_story and isinstance(kiosk, dict):
+                for key in ("food_max_cost", "food_client_choice"):
+                    if key in kiosk:
+                        config[key] = kiosk[key]
+            return cls(config)
         except (OSError,ValueError):
             return cls()
 
@@ -267,7 +280,7 @@ class StoryActions:
         if key in self.sent:
             return None
         self.sent.add(key) # no repeated purchase even if outcome is uncertain
-        observer = getattr(self, "analysis", None) if key in ("food_hint", "kiosk_guide_close") else None
+        observer = getattr(self, "analysis", None) if key in ("food_hint", "food_hint_draw", "kiosk_guide_close") else None
         channel = "food_hint_dialog" if dialog_hint else key
         if observer is not None:
             observer.action(channel, "start")
@@ -378,7 +391,7 @@ class StoryActions:
             self.trace_food_request(item_id)
         return api.setbotfood(item_id)
 
-    def tick_kiosk(self, api, run, icons, labels, checkpoint, ready, blocked=False, current=None):
+    def tick_kiosk(self, api, run, icons, labels, checkpoint, ready, blocked=False, current=None, draws=None):
         if self.disconnected:
             return None
         self.enter("kiosk")
@@ -391,7 +404,11 @@ class StoryActions:
         notice_at = run.food_notice_at
         guide_pending = run.guide_open and "kiosk_guide_close" not in self.sent
         food_guide = run.guide_id in (FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
-        if (blocked or pending_dialog or run.open or run.closed or hint or guide_pending
+        button = None
+        if (not blocked and not pending_dialog and not run.open and not run.closed
+                and not hint and not run.guide_open and notice_at is None and "food_buy" not in self.sent):
+            button = hint_button(api, draws)
+        if (blocked or pending_dialog or run.open or run.closed or hint or guide_pending or button is not None
                 or notice_at is not None or "food_buy" in self.sent):
             run.stop(api)
         if generation != run.generation or (current and not current()):
@@ -416,7 +433,7 @@ class StoryActions:
                 cap = self.config.get("food_max_cost", 100)
                 ready_for_choice = run.plain or notice_at is not None
                 if (ready_for_choice and not run.unsafe and type(item_id) is int and item_id > 0
-                        and type(cap) is int and cap >= 580):
+                        and (cap is None or (type(cap) is int and cap >= 580))):
                     self._once("food_buy", lambda: self.send_food(api, item_id),
                                f"Киоск · выбор ID {item_id}, цена не передана")
                 else:
@@ -431,13 +448,22 @@ class StoryActions:
         elif guide_pending:
             self._once("kiosk_guide_close", lambda: run.dismiss_guide(api, now),
                        f"Киоск · закрытие подсказки {KIOSK_GUIDE_INTERFACE}, ID {run.guide_id}")
+        elif button is not None and "food_hint_draw" not in self.sent:
+            self._once("food_hint_draw", lambda: api.sendClickTextdraw(button),
+                       "Киоск · нижняя кнопка «Еда и голод»")
         elif food_guide and (run.guide_close_sent or run.guide_close_confirmed):
-            self.status = ("Киоск · жду меню после подсказки" if now < run.next_try else
-                           "Киоск · после подсказки меню ещё не пришло")
+            retry = run.retry_menu(api, now) if ready else None
+            self.status = retry or ("Киоск · жду меню после подсказки" if now < run.next_try else
+                                    "Киоск · после подсказки меню ещё не пришло")
         elif food_guide and run.guide_open:
             self.status = "Киоск · движок не отправил закрытие подсказки"
+        elif self.sent & {"food_hint", "food_hint_draw"} and now < run.next_try:
+            self.status = "Киоск · жду меню после подсказки"
         else:
             self.status = run.approach(api, icons, labels, checkpoint, ready, now)
+        if self.sent & {"food_hint", "food_hint_draw"} and run.hint_at is None:
+            run.hint_at = now
+            run.next_try = max(run.next_try, now + 3)
         if "food_buy" in self.sent and run.buy_at is None:
             run.buy_at = now
         run.status = self.status
@@ -610,6 +636,8 @@ class StoryActions:
         matches = [l["position"] for l in labels if isinstance(l,dict)
                  and clean(l.get("text"))=="место добычи руды" and valid_point(l.get("position"))
                  and math.dist(position,l["position"])<=25 and abs(position[2]-l["position"][2])<=3]
+        if isinstance(checkpoint, (tuple, list)):
+            checkpoint = checkpoint[:3]
         if len(matches) > 1 and valid_point(checkpoint):
             matches = [p for p in matches if math.dist(p, checkpoint) <= 2]
         if len(matches) != 1:

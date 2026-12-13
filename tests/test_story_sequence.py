@@ -1,0 +1,242 @@
+"""Offline replay of the opening quests. No network or game assets required."""
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from types import SimpleNamespace as NS
+from unittest.mock import Mock, patch
+
+import rakbot
+from slava_routes import ROUTES
+from story_actions import StoryActions, dialog_choice
+from story_guard import MILESTONES
+from story_interfaces import StoryMenus
+from story_kiosk import KioskRun, PATH, START
+from story_transport import PARKING, StoryTransport
+
+IDS = NS(AUTH=38, PASSWORD=50, SPAWN_SELECT=50, NOTIFICATION=13, DIALOG_MENU=10,
+         NPC_DIALOG=63, DIALOG_NPC=114, SHOP_FOOD=3, CASES=73, INVENTORY=33,
+         CINEMATIC=76, REWARD=74, QUEST_TASK=39, CALL_NOTIFICATION=65)
+FOOD = [dict(name="Хот-Дог", id=21, price=120), dict(name="Сосиска в тесте", id=42, price=580)]
+PARK = dict(dialog_id=7, dialog_style=5, dialog_title="Вызов транспорта",
+            dialog_info="номер\tназвание\tстоимость\tвзаимодействие\n1.\tЛасточка дяди Славы\tБесплатно\tвызвать",
+            dialog_button1="Выбрать", dialog_button2="")
+
+
+class StorySequence(unittest.TestCase):
+    def test_levelup_kiosk(self):
+        for body, expected in [
+                (dict(items=FOOD), 42),
+                (dict(items=[dict(FOOD[0],price=1200)]), 21),
+                (dict(currency="BC",items=FOOD), None),
+                (dict(items=[dict(FOOD[0],donate=True)]), None),
+                (dict(items=[]), None),
+                ({}, 8)]:
+            api = Mock()
+            api.GetDialog.return_value = None
+            run, actions = KioskRun(), StoryActions.load(levelup_story=True)
+            run.receive(dict(body, o=1))
+            run.opened_at -= 4
+            for _ in range(2):
+                actions.tick_kiosk(api, run, {}, [], None, True)
+            if expected:
+                api.setbotfood.assert_called_once_with(expected)
+            else:
+                api.setbotfood.assert_not_called()
+
+    def test_bottom_button_requires_live_food_title_and_unique_control(self):
+        for title, keys, expected in [("Еда и голод", [4], True), ("Магазин", [4], False),
+                                      ("Еда и голод", [4, 5], False)]:
+            api = Mock()
+            api.GetDialog.return_value = None
+            live = {2: dict(text=title), **{k:dict(x=320,y=412,selectable=True,text="") for k in keys}}
+            api.gettextdraw.side_effect = live.get
+            draws = {2: ("Еда и голод",False), **{k:("",True) for k in keys}}
+            run, actions = KioskRun(), StoryActions.load(levelup_story=True)
+            for _ in range(2):
+                actions.tick_kiosk(api, run, {}, [], None, False, draws=draws)
+            if expected:
+                api.sendClickTextdraw.assert_called_once_with(4)
+            else:
+                api.sendClickTextdraw.assert_not_called()
+            api.setbotfood.assert_not_called()
+
+    def test_free_story_vehicle_only(self):
+        self.assertEqual(dialog_choice("parking", PARK), {"r":1, "l":0})
+        for name in ["платно", "500 рублей"]:
+            self.assertIsNone(dialog_choice("parking", dict(PARK,
+                dialog_info=PARK["dialog_info"].replace("Бесплатно",name))))
+        api = Mock()
+        api.getbotinterior.return_value = 0
+        api.getbotposition.return_value = (0,0,0)
+        api.getbottargetposition.return_value = None
+        actions = StoryActions()
+        actions.enter("enter_first")
+        car = StoryTransport()
+        car.before_call = {22}
+        api.getallvehicles.return_value = {22: dict(vehicle_id=22,model_id=1,x=1,y=0,z=0)}
+        car.enter(actions, api, "enter_first", (1,0,0), {})
+        api.setbotvehicle.assert_not_called()
+
+    def test_retry_only_after_close_at_live_counter(self):
+        api = Mock()
+        api.GetDialog.return_value = api.getbottargetposition.return_value = None
+        api.getbotposition.return_value = (1,2,3)
+        api.getbotsyncstate.return_value = "onfoot"
+        api.getallpickups.return_value = {14: dict(x=1,y=2,z=3)}
+        run, actions = KioskRun(), StoryActions.load(levelup_story=True)
+        run.standing_at, run.last_pickup, run.last_button = (1,2,3), 14, 18
+        run.receive_guide(dict(o=1,id=23))
+        with patch("time.monotonic", return_value=1):
+            actions.tick_kiosk(api, run, {}, [], None, True)
+        self.assertIsNone(run.retry_menu(api, 5))
+        run.receive_guide(dict(c=1))
+        for now in (3, 5, 9, 15):
+            with patch("time.monotonic", return_value=now):
+                actions.tick_kiosk(api, run, {}, [], None, True)
+        api.pickup_interact.assert_called_once_with(18)
+        api.setbotfood.assert_not_called()
+        run.receive(dict(o=1,items=FOOD))
+        actions.tick_kiosk(api, run, {}, [], None, True)
+        api.setbotfood.assert_called_once_with(42)
+
+    def test_slava_phone_call(self):
+        menus = StoryMenus()
+        call = dict(o=1, h="Дядя Слава", b="Ответить", s="Нажмите 'Ответить' для ответа на звонок дяди Славы.", t=2)
+        menus.enter("kiosk")
+        menus.receive(IDS.CALL_NOTIFICATION, call, IDS)
+        self.assertIsNone(menus.slava_call)
+        menus.enter("exit_shop")
+        menus.receive(IDS.CALL_NOTIFICATION, call, IDS)
+        self.assertEqual(menus.slava_call,2)
+        menus.receive(IDS.CALL_NOTIFICATION, dict(call,h="Другой игрок"), IDS)
+        self.assertIsNone(menus.slava_call)
+        menus.receive(IDS.CALL_NOTIFICATION, call, IDS)
+        menus.receive(IDS.CALL_NOTIFICATION, dict(c=1), IDS)
+        self.assertIsNone(menus.slava_call)
+
+    def test_leave_only_assigned_car_at_destination(self):
+        api = Mock()
+        api.getbotinterior.return_value = 0
+        api.getbotposition.return_value = (0,0,0)
+        api.getbottargetposition.return_value = None
+        car, actions = StoryTransport(), StoryActions()
+        car.car = (31,7)
+        actions.enter("drive_shop")
+        self.assertFalse(car.at_destination(api, dict(goal=(20,1,0))))
+        self.assertTrue(car.at_destination(api, dict(goal=(5,1,0))))
+        api.getbotvehicle.return_value = dict(vehicle_id=17,seat_id=0)
+        car.exit(actions,api)
+        api.setbotvehicle.assert_not_called()
+        api.getbotvehicle.return_value = dict(vehicle_id=31,seat_id=0)
+        car.exit(actions,api)
+        car.exit(actions,api)
+        api.setbotvehicle.assert_called_once_with(0)
+
+    def test_worker_spawn_to_first_drive(self):
+        events, callbacks = [], {}
+        def register(event, **kw):
+            def bind(fn):
+                callbacks[fn.__name__] = fn
+                return fn
+            return bind
+        api = Mock()
+        api.session.players.bot.frozen = False
+        api.session.connected = True
+        api.getbotposition.return_value = ROUTES[3].spawn
+        api.getbotsyncstate.return_value = "onfoot"
+        api.getbottargetposition.return_value = api.GetDialog.return_value = None
+        api.getallpickups.return_value = api.getallvehicles.return_value = {}
+        api.getall3dtextlabels.return_value = {4:dict(text="Дядя Слава",attached_player_id=65535,
+            attached_vehicle_id=65535, x=START[0],y=START[1],z=START[2])}
+        for method in ("getbotid","getbotinterior","getbothealth","getbotarmour","getbotmoney","getbotskin"):
+            getattr(api, method).return_value = 0
+        class End(BaseException):
+            pass
+        def quest(index):
+            events.append(MILESTONES[index]["id"])
+            callbacks["on_quest"](api,MILESTONES[index]["task"])
+        def spawn():
+            callbacks["on_spawn"](api)
+            quest(0)
+            return True
+        def move(*pos, **kwargs):
+            api.getbotposition.return_value = pos
+            if kwargs["mode"] == "vehicle":
+                events.append("driving")
+                raise End()
+            return 1
+        def interact(key):
+            if events[-1] == "kiosk":
+                callbacks["on_ui"](api,87,dict(o=1,id=23,page=1))
+            elif events[-1] == "parking":
+                api.GetDialog.return_value = PARK
+            else:
+                callbacks["on_npc"](api,"Дядя Слава | Обучение",events[-1],0,[dict(key=9,text="Хорошо")])
+        def npc(key):
+            quest(1 if events[-1] == "approach" else 3)
+        def choose_car(**kw):
+            api.GetDialog.return_value = None
+            quest(4)
+            car = dict(vehicle_id=17,model_id=1,x=PARKING[0]+2,y=PARKING[1],z=PARKING[2])
+            api.getallvehicles.return_value = {17:car}
+            api.getvehicle.return_value = car
+            callbacks["on_checkpoint"](api,car["x"],car["y"],car["z"],2)
+            return True
+        def board(key, seat_id):
+            api.getbotsyncstate.return_value = "vehicle"
+            quest(5)
+            callbacks["on_race_checkpoint"](api,0,(2752,-2420,21),(2755,-2418,21),2)
+            return True
+        api.connect.side_effect = spawn
+        api.MoveToCoord.side_effect = move
+        api.pickup_interact.side_effect = interact
+        api.send_npc_dialog_response.side_effect = npc
+        api.SendDialogResponse.side_effect = choose_car
+        api.setbotvehicle.side_effect = board
+        now = [100.]
+        def sleep(delay):
+            now[0] += 0.25
+            if api.close_interface.called and not api.setbotfood.called:
+                events.append("menu")
+                callbacks["on_ui"](api,87,dict(c=1))
+                callbacks["on_ui"](api,3,dict(o=1,items=FOOD))
+            if api.setbotfood.called and events[-1]=="menu":
+                quest(2)
+            if now[0]>120:
+                raise End()
+        class Offline:
+            def __init__(self,*args,**kwargs):
+                self.api = api
+                self.session = api.session
+                self.session.is_reconnecting.return_value = False
+                self.session.registration.status.return_value = {"state":"authenticated"}
+            def close(self):
+                pass
+        modules = {"bot":NS(Bot=Offline),"core":NS(logger=Mock()),"logic.json_ui":NS(JsonUIConfig=Mock()),
+            "logic.registration":NS(RegistrationConfig=Mock()),"logic.events":NS(emitter=NS(on=register)),
+            "samp.interfaces":NS(InterfaceID=IDS,build_json_packet=Mock()),
+            "samp.packets":NS(PacketBuilder=Mock()),"samp.parsers":NS(RPC_PARSERS={}),
+            "samp.sync":NS(PlayerSyncScheduler=Mock())}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(sys.modules, modules), \
+                patch.object(rakbot.signal,"signal"), patch.object(sys,"path",list(sys.path)), \
+                patch.dict(os.environ, {}, clear=True), patch("time.sleep",sleep), \
+                patch("time.monotonic",lambda:now[0]):
+            profile = Path(tmp)/"account.json"
+            profile.write_text(json.dumps(dict(password="example", nick="test", ip="127.0.0.1", port=1)))
+            try:
+                rakbot.worker(profile, "existing", tutorial=True, levelup=True)
+            except End:
+                pass
+            details = json.loads((Path(tmp)/"status.json").read_text())
+            self.assertEqual(events,["approach","kiosk","menu","return_first","parking","enter_first",
+                                     "drive_shop","driving"], str((details["story_action_status"],details["failure"],
+                                                                  details["tutorial_trace"])))
+        api.close_interface.assert_called_once_with(87)
+        api.setbotfood.assert_called_once_with(42)
+        api.setbotvehicle.assert_called_once_with(17,seat_id=0)
+        self.assertIn(PATH[-1],[call.args for call in api.MoveToCoord.call_args_list])
+        self.assertEqual(api.send_npc_dialog_response.call_count,2)
+        api.sendchat.assert_not_called()

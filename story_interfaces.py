@@ -17,6 +17,8 @@ class StoryMenus:
 
     def reset(self):
         self.menu = self.source = None
+        self.story_guide = None
+        self.slava_call = None
         self.rewards = []
         self.cases = []
         self.prizes = []
@@ -29,6 +31,15 @@ class StoryMenus:
 
     def receive(self, interface, data, ids):
         closed = data.get("c") == 1 and data.get("o") != 1
+        if interface == getattr(ids, "CALL_NOTIFICATION", None):
+            if closed or data.get("o") == 1:
+                self.slava_call = None
+            if (self.stage in ("exit_shop", "drive_style", "exit_second_shop", "enter_second_car",
+                               "exit_mine", "enter_return_car", "return_final")
+                    and not closed and data.get("o") == 1 and task_key(data.get("h")) == "дядя слава"
+                    and task_key(data.get("b")) == "ответить" and "звонок дяди славы" in task_key(data.get("s"))
+                    and type(data.get("t")) is int and data["t"] >= 0):
+                self.slava_call = data["t"]
         if interface == ids.INVENTORY and (closed or data.get("t") in (16, 34)):
             self.inventory = None
         elif interface == ids.REWARD and closed:
