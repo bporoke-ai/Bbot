@@ -1,83 +1,38 @@
 """One-shot SOCKS5 UDP diagnostic; local fixture never exposes a public relay."""
 import secrets
+from contextlib import closing
+import select
 import socket
 import struct
 import threading
 import time
-from urllib.parse import unquote, urlsplit
+
+from proxy_transport import ProxyError, SocksUDP, ipv4_header, parse_proxy, read_exact
 
 TIMEOUT = 4
-
-
-def read_exact(sock, size):
-    data = bytearray()
-    while len(data) < size:
-        part = sock.recv(size - len(data))
-        if not part:
-            raise ConnectionError("closed")
-        data.extend(part)
-    return bytes(data)
-
-
-def ipv4_header(address):
-    return b"\x00\x00\x00\x01" + socket.inet_aton(address[0]) + struct.pack("!H", address[1])
 
 
 def check_proxy(url, target, payload, validate):
     lines = []
     stage = "Конфигурация"
     try:
-        parsed = urlsplit(url)
-        if parsed.scheme.lower() != "socks5" or not parsed.hostname or not parsed.port:
-            raise ValueError()
-        user = unquote(parsed.username or "").encode("utf-8")
-        password = unquote(parsed.password or "").encode("utf-8")
-        if len(user) > 255 or len(password) > 255:
-            raise ValueError()
-        stage = "TCP-соединение"
-        with socket.create_connection((parsed.hostname, parsed.port), timeout=TIMEOUT) as tcp:
-            tcp.settimeout(TIMEOUT)
-            lines.append("✅ TCP-соединение")
-            stage = "SOCKS5 / авторизация"
-            methods = b"\x00\x02" if user or password else b"\x00"
-            tcp.sendall(b"\x05" + bytes([len(methods)]) + methods)
-            version, method = read_exact(tcp, 2)
-            if version != 5 or method not in methods:
-                raise ValueError()
-            if method == 2:
-                tcp.sendall(b"\x01" + bytes([len(user)]) + user + bytes([len(password)]) + password)
-                if read_exact(tcp, 2) != b"\x01\x00":
-                    raise ValueError()
-            lines.append("✅ SOCKS5 / согласование авторизации")
-            stage = "UDP ASSOCIATE"
-            tcp.sendall(b"\x05\x03\x00\x01" + b"\x00" * 6)
-            version, reply, reserved, atyp = read_exact(tcp, 4)
-            if version != 5 or reply != 0 or reserved != 0:
-                return lines + [f"❌ UDP ASSOCIATE: код ответа {reply}"]
-            if atyp == 1:
-                host = socket.inet_ntoa(read_exact(tcp, 4))
-            elif atyp == 3:
-                host = read_exact(tcp, read_exact(tcp, 1)[0]).decode("ascii")
-            else:
-                raise ValueError()
-            port = struct.unpack("!H", read_exact(tcp, 2))[0]
-            if not port:
-                raise ValueError()
-            if host == "0.0.0.0":
-                host = parsed.hostname
-            lines.append("✅ UDP ASSOCIATE")
+        with closing(SocksUDP(parse_proxy(url), target, TIMEOUT)) as transport:
+            transport.connect(lambda step: lines.append(f"✅ {step}"))
             stage = "UDP-запрос и ответ"
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-                udp.settimeout(TIMEOUT)
-                udp.connect((host, port))
-                start = time.monotonic()
-                udp.send(ipv4_header(target) + payload)
-                data = udp.recv(4096)
-                if len(data) < 10 or data[:10] != ipv4_header(target) or not validate(data[10:]):
-                    raise ValueError()
-                elapsed = (time.monotonic() - start) * 1000
-            lines.append(f"✅ UDP-запрос и ответ: {elapsed:.0f} мс")
-    except (OSError, ValueError, UnicodeError) as exc:
+            start = time.monotonic()
+            transport.send(payload)
+            while True:
+                remaining = TIMEOUT - (time.monotonic() - start)
+                if remaining <= 0 or not select.select([transport.udp], [], [], remaining)[0]:
+                    raise TimeoutError()
+                reply = transport.recv()
+                if reply is not None and validate(reply):
+                    elapsed = (time.monotonic() - start) * 1000
+                    lines.append(f"✅ {stage}: {elapsed:.0f} мс")
+                    break
+    except ProxyError as exc:
+        lines.append(f"❌ {exc}")
+    except (OSError, ValueError) as exc:
         lines.append(f"❌ {stage}: {type(exc).__name__}")
     return lines
 

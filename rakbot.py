@@ -18,6 +18,7 @@ from zipfile import ZipFile
 from game_interaction import CONTEXT_INTERACTION, InteractionReply, nearby_interaction_points, sync_standing
 from rpc_analysis import Analysis
 from transport_diagnostics import TutorialTransportDiagnostics
+from proxy_transport import ProxyError
 from levelup import LevelUpWalker
 from story_guard import StoryGuard, skip_label
 from story_actions import StoryActions, foreman_answer, ITEM_TASKS, BUY_TASKS
@@ -279,6 +280,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     account = json.loads(profile.read_text())
     proxy = os.environ.pop("_BBOT_WORKER_PROXY", None)
+    game_proxy = None
     status = profile.with_name("status.json")
     stopping = False
     request = status.with_name("spawn_request.json")
@@ -944,6 +946,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             code = "connection_rejected"
         elif str(reason).lower().startswith("no "):
             code = "handshake_timeout"
+            if game_proxy is not None and stage == "open_connection_reply":
+                reason = game_proxy.timeout_reason()
         else:
             code = "connection_failed"
         record_failure(code, stage, reason)
@@ -961,9 +965,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     @emitter.on("onconnect", sync=True)
     def on_connected(api):
-        nonlocal network_failure, world_seen, arrival_interaction
+        nonlocal network_failure, last_failure, world_seen, arrival_interaction
         with lock:
-            network_failure = None
+            network_failure = last_failure = None
             world_seen = False
             arrival_interaction = None
             interaction_reply.reset()
@@ -1490,6 +1494,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                        "screen_buttons": [f"{key}: {label}" for key, labels in buttons.items() for label in labels]
                            + [f"TextDraw {key}: {value[0] or '(без названия)'}" for key, value in list(textdraws.items())[:100] if value[1]]
                            + [f"Спавн: {item}" for item in (spawn_options or [])[:50] if type(item) is int]}
+        if game_proxy is not None:
+            details["proxy_status"] = game_proxy.snapshot()
         payload = json.dumps(details, ensure_ascii=False, separators=(",", ":"))
         if payload == last_report:
             return
@@ -1500,22 +1506,20 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     bot = None
     try:
         report("connecting")
-        try:
-            bot = HeadlessBot(
-                account["ip"], account["port"], account["nick"],
-                sync_scheduler=PlayerSyncScheduler(), fps=20 if (levelup or cbt2) else 50,
-                proxy_address=proxy,
-                json_ui=JsonUIConfig(console_output=False, auto_close_cinematic=True),
-                registration=RegistrationConfig(
-                    enabled=True, auto_login=(mode == "existing"), password=account["password"]
-                ),
-            )
-        except Exception:
-            if not proxy:
-                raise
-            record_failure("transport_error", "proxy", "Не удалось настроить SOCKS5-прокси с UDP")
-            report("transport_error")
-            return 1
+        bot = HeadlessBot(
+            account["ip"], account["port"], account["nick"],
+            sync_scheduler=PlayerSyncScheduler(), fps=20 if (levelup or cbt2) else 50,
+            json_ui=JsonUIConfig(console_output=False, auto_close_cinematic=True),
+            registration=RegistrationConfig(
+                enabled=True, auto_login=(mode == "existing"), password=account["password"]
+            ),
+        )
+        if proxy:
+            from game_proxy import GameProxy
+            game_proxy = GameProxy(bot, proxy)
+            # Prepare the actual association once. Configuration failures must reach
+            # the supervisor before PyRakBR can retry a rejected login.
+            game_proxy.create_transport(account["ip"], account["port"]).connect()
         if cbt2:
             if (str(account["ip"]), int(account["port"])) != (cbt_group.HOST, cbt_group.PORT):
                 raise ValueError("CBT-2 разрешён только для 80.66.82.19:7030")
@@ -1558,6 +1562,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         bot.session.registration.handle = handle_auth
         if not bot.api.connect():
             if not (bot.session.is_reconnecting() or bot.session.is_handshake_recovery_pending()):
+                if game_proxy is not None and network_failure is None:
+                    record_failure("connection_failed", "handshake", "Соединение через SOCKS5 закрыто до INIT_GAME")
                 report(network_failure or "connection_failed")
                 return 1
         while not stopping:
@@ -2176,6 +2182,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             time.sleep(0.05 if mine_poll else 0.1 if moving else 1)
         report("stopped")
         return 0
+    except ProxyError as exc:
+        record_failure("transport_error", exc.stage, exc.reason)
+        report("transport_error")
+        return 1
     except Exception as exc:
         record_failure("error", "worker", type(exc).__name__)
         report("error")
@@ -2186,7 +2196,11 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 if recording is not None:
                     recording.stop(bot.api)
             finally:
-                bot.close()
+                try:
+                    bot.close()
+                finally:
+                    if game_proxy is not None:
+                        game_proxy.close()
 
 
 if __name__ == "__main__":
