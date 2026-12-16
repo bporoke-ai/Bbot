@@ -1,4 +1,4 @@
-"""One-shot SOCKS5 UDP diagnostic; local fixture never exposes a public relay."""
+"""Bounded SOCKS5 UDP diagnostic; local fixture never exposes a public relay."""
 import secrets
 from contextlib import closing
 import select
@@ -12,24 +12,41 @@ from proxy_transport import ProxyError, SocksUDP, ipv4_header, parse_proxy, read
 TIMEOUT = 4
 
 
-def check_proxy(url, target, payload, validate):
+def _probe(transport, payload, validate):
+    start = time.monotonic()
+    transport.send(payload)
+    while True:
+        remaining = TIMEOUT - (time.monotonic() - start)
+        if remaining <= 0 or not select.select([transport.udp], [], [], remaining)[0]:
+            return None
+        reply = transport.recv()
+        if reply is not None and validate(reply):
+            return (time.monotonic() - start) * 1000
+
+
+def check_proxy(url, target, payload, validate, *, retry_silent=False):
     lines = []
     stage = "Конфигурация"
+
+    def progress(step):
+        lines.append(("↻ " if step.startswith("Повтор") else "✅ ") + step)
+
     try:
-        with closing(SocksUDP(parse_proxy(url), target, TIMEOUT)) as transport:
-            transport.connect(lambda step: lines.append(f"✅ {step}"))
-            stage = "UDP-запрос и ответ"
-            start = time.monotonic()
-            transport.send(payload)
-            while True:
-                remaining = TIMEOUT - (time.monotonic() - start)
-                if remaining <= 0 or not select.select([transport.udp], [], [], remaining)[0]:
-                    raise TimeoutError()
-                reply = transport.recv()
-                if reply is not None and validate(reply):
-                    elapsed = (time.monotonic() - start) * 1000
+        config = parse_proxy(url)
+        for announce in (False, True):
+            stage = "UDP ASSOCIATE"
+            with closing(SocksUDP(config, target, TIMEOUT, announce_port=announce)) as transport:
+                transport.connect(progress)
+                stage = "UDP-запрос и ответ"
+                elapsed = _probe(transport, payload, validate)
+                if elapsed is not None:
                     lines.append(f"✅ {stage}: {elapsed:.0f} мс")
                     break
+                if not retry_silent or transport.announce_port or not transport.silent:
+                    lines.append(f"❌ {stage}: нет подтверждения, получено {transport.received}, "
+                                 f"отброшено {transport.dropped}")
+                    break
+                lines.append("↻ Нет UDP-ответа, повтор с указанием порта")
     except ProxyError as exc:
         lines.append(f"❌ {exc}")
     except (OSError, ValueError) as exc:
@@ -81,10 +98,12 @@ def local_test():
 
 
 def configured_test(url):
-    # Single ordinary DNS query to a public recursive resolver, no game traffic.
+    # DNS through the selected proxy only, no game traffic.
     transaction = secrets.token_bytes(2)
     query = transaction + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x03com\x00\x00\x01\x00\x01"
-    return check_proxy(url, ("1.1.1.1", 53), query, lambda data: len(data) >= 12 and data[:2] == transaction and bool(data[2] & 0x80))
+    return check_proxy(url, ("1.1.1.1", 53), query,
+                       lambda data: len(data) >= 12 and data[:2] == transaction and bool(data[2] & 0x80),
+                       retry_silent=True)
 
 
 if __name__ == "__main__":

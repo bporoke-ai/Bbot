@@ -281,6 +281,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     account = json.loads(profile.read_text())
     proxy = os.environ.pop("_BBOT_WORKER_PROXY", None)
     game_proxy = None
+    direct_ping = None
     status = profile.with_name("status.json")
     stopping = False
     request = status.with_name("spawn_request.json")
@@ -948,6 +949,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             code = "handshake_timeout"
             if game_proxy is not None and stage == "open_connection_reply":
                 reason = game_proxy.timeout_reason()
+            elif direct_ping is not None and stage == "open_connection_reply":
+                reason = f"Нет подтверждения игры по UDP напрямую. HTTP — {direct_ping.status}"
         else:
             code = "connection_failed"
         record_failure(code, stage, reason)
@@ -1520,6 +1523,11 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             # Prepare the actual association once. Configuration failures must reach
             # the supervisor before PyRakBR can retry a rejected login.
             game_proxy.create_transport(account["ip"], account["port"]).connect()
+            if game_proxy.transport.announce_port:
+                report("connecting")
+        elif not cbt2 and account["port"] == 5125:
+            from game_proxy import DirectPrePing
+            direct_ping = bot.session.http_pre_ping = DirectPrePing(bot.session)
         if cbt2:
             if (str(account["ip"]), int(account["port"])) != (cbt_group.HOST, cbt_group.PORT):
                 raise ValueError("CBT-2 разрешён только для 80.66.82.19:7030")
@@ -1560,7 +1568,22 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 original_handle(packet)
 
         bot.session.registration.handle = handle_auth
-        if not bot.api.connect():
+        connected = bot.api.connect()
+        # PyRakBR stops its receive loop and closes the failed transport before
+        # onHandshakeFailed. Only retry a silent initial OPEN, never a login,
+        # an established story or an explicit refusal from the proxy/server.
+        if (not connected and not stopping and game_proxy is not None
+                and network_failure == "handshake_timeout" and last_failure["stage"] == "open_connection_reply"
+                and not game_proxy.transport.announce_port and game_proxy.transport.silent
+                and not bot.session.is_reconnecting()):
+            note("SOCKS5: нет UDP-ответа, повтор с указанием исходного порта")
+            network_failure = last_failure = None
+            game_proxy.announce_port = True
+            game_proxy.create_transport(account["ip"], account["port"]).connect()
+            report("connecting")
+            if not stopping:
+                connected = bot.api.connect()
+        if not connected:
             if not (bot.session.is_reconnecting() or bot.session.is_handshake_recovery_pending()):
                 if game_proxy is not None and network_failure is None:
                     record_failure("connection_failed", "handshake", "Соединение через SOCKS5 закрыто до INIT_GAME")
