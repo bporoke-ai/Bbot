@@ -19,7 +19,6 @@ def location_lines(details, stage):
             door = point(shop.get("target"))
             if door:
                 lines.append("Вход в 24/7 · " + coordinates(door, pos))
-            lines.append("Поиск у двери · " + clean(shop.get("scan")))
         lines.extend("• " + clean(event, 140) for event in shop.get("events", [])[-5:])
     if pos:
         lines.append(f"Позиция · {coordinates(pos)} · интерьер {character.get('interior', '?')}")

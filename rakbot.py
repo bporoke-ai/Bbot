@@ -1679,12 +1679,12 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                 entrance = SHOP_STAGES[video_stage]
                                 shop_pos = world_point(bot.api.getbotposition())
                                 if shop_visit is None or shop_visit.entrance != entrance:
-                                    shop_visit = ShopVisit(entrance, position=shop_pos, goal=shop_goal)
-                                trip_status = shop_visit.prepare(bot.api, video_stage, shop_pos)
+                                    shop_visit = ShopVisit(entrance)
+                                trip_status = shop_visit.prepare(bot.api, video_stage, shop_pos, goal=shop_goal)
                                 if not shop_visit.inside:
                                     # The task may change to "buy" before the position update.
                                     route_stage = entrance
-                                    door_target = shop_visit.target
+                                    door_target = shop_visit.door
                         if live_road and not trip_status and bot.api.getbotsyncstate() in ("vehicle", "driver", "invehicle"):
                             route_stage = None
                         else:
@@ -1908,8 +1908,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                     story_actions.status = trip_status
                                 elif recording.failed:
                                     story_actions.status = recording.status
-                                elif recording.finish == "door" and door_target and can_walk:
-                                    story_actions.status = shop_visit.stand(action_api, send_interaction)
+                                elif recording.finish == "door" and action_stage in SHOP_STAGES:
+                                    # Entering 24/7 is automatic, even when the transfer is delayed.
+                                    story_actions.status = shop_visit.stand(action_api)
                                 elif recording.finish == "exit" and action_frozen is False:
                                     action_note = transport.exit(story_actions, action_api)
                                 elif recording.finish in ("door", "interact") and can_walk:
@@ -2094,7 +2095,12 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         if scanning_slava:
                             with lock:
                                 nearby_labels = []
-                if tutorial and scan_due:
+                if tutorial and scan_due and door_target is not None:
+                    # Both 24/7 entrances transfer by proximity. Discard old pickup diagnostics.
+                    with lock:
+                        nearby_pickups = []
+                        pickup_scan = None
+                elif tutorial and scan_due:
                     try:
                         pickups = []
                         all_pickups = api.getallpickups()

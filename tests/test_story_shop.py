@@ -23,7 +23,6 @@ class ShopTests(unittest.TestCase):
         self.transport.car = (23, 1)
         self.api.getbotsyncstate.return_value = "vehicle"
         self.api.getbotvehicle.return_value = {"vehicle_id": 23, "seat_id": 0}
-        self.send = Mock()
 
     def test_driver_confirmation_then_one_command_across_tasks(self):
         engine = self.transport.first_engine
@@ -186,16 +185,14 @@ class ShopTests(unittest.TestCase):
             self.assertIn("отправлена", engine(self.api, "drive_shop"))
         self.api.sendchat.assert_called_once_with("/e")
 
-    def test_no_pickup_while_moving_or_off_marker(self):
-        row = dict(zip("xyz", self.door))
-        self.api.getallpickups.return_value = {81: row, 80: dict(row, x=50)}
+    def test_wait_starts_only_after_stopping_at_marker(self):
         self.visit.prepare(self.api, "drive_shop", self.door)
         self.api.getbottargetposition.return_value = self.door
-        self.visit.stand(self.api, self.send)
+        self.assertIn("жду остановки", self.visit.stand(self.api))
         self.api.getbottargetposition.return_value = None
         self.api.getbotposition.return_value = (self.door[0]+1, *self.door[1:])
-        self.visit.stand(self.api, self.send)
-        self.send.assert_not_called()
+        self.assertIn("ещё не на точке", self.visit.stand(self.api))
+        self.assertIsNone(self.visit.arrived)
 
     def test_entry_timeout_and_log(self):
         self.api.getallpickups.return_value = {81: dict(zip("xyz", self.door))}
@@ -203,27 +200,36 @@ class ShopTests(unittest.TestCase):
         with patch("time.monotonic") as clock:
             for now in [0, 1, 2, 4, 12, 14]:
                 clock.return_value = now
-                status = self.visit.stand(self.api, self.send)
-        self.assertEqual([c.args[3] for c in self.send.call_args_list], ["pickup", "interact"])
+                status = self.visit.stand(self.api)
+        self.api.getallpickups.assert_not_called()
+        self.api.SendPickup.assert_not_called()
+        self.api.pickup_interact.assert_not_called()
         details = {"story_shop": self.visit.snapshot(), "story_progress": {"stage_id": "drive_shop"},
                    "story_action_status": status, "character": {"position": self.door, "interior": 0}}
         log = format_story_log(1, {"online": True}, details, True)
-        for word in ("ID 81", "интерьер 0", "вход не подтверждён", "14 с", "0.00 м", "2310.35"):
+        for word in ("у метки входа", "интерьер 0", "вход не подтверждён", "14 с", "0.00 м", "2310.35"):
             self.assertIn(word, log)
+        self.assertNotIn("Поиск у двери", log)
+        self.assertNotIn("пикап", log.lower())
 
-    def test_no_arbitrary_pickup_or_repeat_if_ambiguous(self):
-        for count in (0, 2):
-            visit = ShopVisit("enter_shop")
-            self.api.getbotposition.return_value = visit.door
-            self.api.getallpickups.return_value = {i: dict(zip("xyz", visit.door)) for i in range(count)}
-            visit.prepare(self.api, "repair_buy", visit.door)
-            self.assertIsNone(visit.pickup)
-            self.send.reset_mock()
-            with patch("time.monotonic", side_effect=[10, 13, 16]):
-                for _ in range(3):
-                    visit.stand(self.api, self.send)
-            self.assertEqual(self.send.call_count, 1)
-            self.assertEqual(self.send.call_args.args[-1], "interact")
+    def test_both_shops_wait_for_automatic_transfer_despite_nearby_pickup(self):
+        for entrance, purchase in (("drive_shop", "medkit_buy"), ("enter_shop", "repair_buy")):
+            with self.subTest(entrance=entrance):
+                visit = ShopVisit(entrance)
+                door = visit.door
+                self.api.getbotposition.return_value = door
+                self.api.getallpickups.return_value = {81: dict(x=door[0]+1, y=door[1], z=door[2])}
+                with patch("time.monotonic", side_effect=[0, 3, 15]):
+                    for stage in (entrance, purchase, purchase):
+                        visit.prepare(self.api, stage, door)
+                        self.assertEqual(visit.snapshot()["target"], door)
+                        self.assertIn("жду переноса", visit.stand(self.api))
+                self.api.getallpickups.assert_not_called()
+                self.api.SendPickup.assert_not_called()
+                self.api.pickup_interact.assert_not_called()
+                self.assertFalse(visit.inside)
+                self.assertIsNone(visit.prepare(self.api, purchase, (1545.65, 416.5, 1001.04)))
+                self.assertTrue(visit.inside)
 
     def test_interior_id_before_player_position(self):
         self.api.getbotinterior.return_value = 3
@@ -238,7 +244,7 @@ class ShopTests(unittest.TestCase):
         far = ShopVisit("drive_shop", position=(10, 4, 1), goal=(80, 4, 1))
         self.assertEqual(far.door, self.door)
 
-    def test_pickup_streamed_during_final_step(self):
+    def test_door_marker_arrives_during_final_step(self):
         from story_routes import RecordedRoute, routes
         path = RecordedRoute()
         self.api.getbotsyncstate.return_value = "onfoot"
@@ -247,8 +253,9 @@ class ShopTests(unittest.TestCase):
         path.tick(self.api, "drive_shop", True, None, door_target=self.door)
         self.assertEqual(self.api.MoveToCoord.call_args.args, self.door)
         self.api.getbotposition.return_value = self.door
-        shifted = (self.door[0] + 1, *self.door[1:])
-        path.tick(self.api, "drive_shop", True, None, door_target=shifted)
+        shifted = (self.door[0] + 0.7, *self.door[1:])
+        self.visit.prepare(self.api, "drive_shop", self.door, goal=shifted)
+        path.tick(self.api, "drive_shop", True, None, door_target=self.visit.door)
         self.assertEqual(self.api.MoveToCoord.call_args.args, shifted)
         self.api.getbotposition.return_value = shifted
         path.tick(self.api, "drive_shop", True, None, door_target=shifted)

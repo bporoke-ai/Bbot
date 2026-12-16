@@ -1,7 +1,7 @@
 """Entrance to 24/7. The quest HUD and the server position can change in either order."""
 import math
 import time
-from game_interaction import CONTEXT_INTERACTION
+
 from story_gps import point
 from story_routes import routes
 
@@ -29,54 +29,27 @@ class ShopVisit:
     def __init__(self, entrance, *, position=None, goal=None):
         self.entrance = entrance
         self.door = tuple(routes()[entrance + ".walk"]["points"][-1])
-        # The GPS first marks the parking place. Only the later marker at the
-        # glass doors can refine the on-foot destination on this route.
-        if entrance == "drive_shop" and goal and math.dist(goal, self.door) <= 1:
-            self.door = (*goal[:2], self.door[2])
-        elif (entrance == "drive_shop" and position and goal and math.dist(position, self.door) > 15
-                and math.dist(position, goal) <= 15 and abs(position[2] - goal[2]) < 3):
-            self.door = (*goal[:2], position[2])
-        self.target = self.door
-        self.pickup = None
-        self.scan = "жду игровые точки у входа"
         self.arrived = None
         self.inside = False
-        self.sent = set()
-        self.error = None
         self.events = []
+        self._update_door(position, goal)
+
+    def _update_door(self, position, goal):
+        # GPS can replace the parking marker with the door after the car stops.
+        if self.entrance != "drive_shop" or not goal or self.arrived is not None:
+            return
+        recorded = routes()["drive_shop.walk"]["points"][-1]
+        if math.dist(goal, recorded) <= 1:
+            self.door = (*goal[:2], recorded[2])
+        elif (position and math.dist(position, recorded) > 15
+              and math.dist(position, goal) <= 15 and abs(position[2] - goal[2]) < 3):
+            self.door = (*goal[:2], position[2])
 
     def note(self, message):
         if not self.events or self.events[-1] != message:
             self.events = (self.events + [message])[-5:]
 
-    def scan_door(self, api):
-        # Door models and IDs may differ across sessions. Never pick a random
-        # nearby item. The recorded floor height avoids walking below the map.
-        matches = []
-        try:
-            for key, row in api.getallpickups().items():
-                if type(key) is not int or key < 0 or not isinstance(row, dict):
-                    continue
-                xyz = point([row.get(axis) for axis in "xyz"])
-                if (xyz and math.dist(self.door[:2], xyz[:2]) <= 2
-                        and abs(self.door[2] - xyz[2]) <= 1.6):
-                    matches.append((key, xyz))
-        except Exception as exc:
-            self.scan = "ошибка чтения пикапов " + type(exc).__name__
-            self.pickup = None
-            return
-        self.pickup = None
-        self.target = self.door
-        if len(matches) == 1:
-            self.pickup, xyz = matches[0]
-            self.target = (*xyz[:2], self.door[2])
-            self.scan = f"пикап ID {self.pickup}"
-        elif matches:
-            self.scan = f"у двери {len(matches)} пикапа, ID неоднозначен"
-        else:
-            self.scan = "пикап у двери не найден, использую точку из видео"
-
-    def prepare(self, api, stage, pos):
+    def prepare(self, api, stage, pos, *, goal=None):
         """Return a blocking status when no exterior movement is appropriate."""
         if pos is None:
             return "24/7 · жду координаты персонажа"
@@ -91,45 +64,24 @@ class ShopVisit:
             return "24/7 · персонаж покинул зону прилавка, жду позицию в магазине"
         if api.getbotinterior() != 0:
             return "24/7 · интерьер изменился, жду координаты магазина"
-        if math.dist(pos, self.door) < 15 and not self.sent:
-            self.scan_door(api)
+        self._update_door(pos, goal)
         return None
 
-    def stand(self, api, send):
+    def stand(self, api):
+        """The server moves the player into the store on proximity alone."""
         pos = point(api.getbotposition())
         if not pos or api.getbotinterior() != 0 or api.getbottargetposition() is not None:
             return "24/7 · жду остановки на входе"
-        if math.dist(pos, self.target) > 0.25:
+        if math.dist(pos, self.door) > 0.25:
             return "24/7 · персонаж ещё не на точке входа"
         now = time.monotonic()
         if self.arrived is None:
             self.arrived = now
-            self.note("Остановка у двери · " + self.scan)
+            self.note("Персонаж у метки входа в 24/7")
         elapsed = now - self.arrived
-        if self.error:
-            return self.error
-        if self.pickup is not None and not self.sent:
-            method, key = "pickup", self.pickup
-        elif elapsed >= 2 and "interact" not in self.sent:
-            # The video also shows the contextual door button. Allow the
-            # server to transfer the player before trying it, at most once.
-            method, key = "interact", CONTEXT_INTERACTION
-        else:
-            if elapsed >= 10:
-                return f"24/7 · вход не подтверждён за {int(elapsed)} с · {self.scan}. Сервер не сменил позицию"
-            return "24/7 · стою у входа, жду переноса в магазин · " + self.scan
-        self.sent.add(method)
-        label = f"Пикап ID {key}" if method == "pickup" else "Кнопка входа"
-        try:
-            if send(api, key, "Вход в 24/7", method) is False:
-                raise ValueError("rejected")
-        except Exception as exc:
-            self.error = f"24/7 · {label} · ошибка отправки {type(exc).__name__}"
-            self.note(self.error)
-            return self.error
-        self.note(label + " · запрос отправлен")
-        return "24/7 · " + self.events[-1] + ", жду интерьер"
+        if elapsed >= 10:
+            return f"24/7 · вход не подтверждён за {int(elapsed)} с · жду переноса в магазин"
+        return "24/7 · стою у метки, жду переноса в магазин"
 
     def snapshot(self):
-        return {"target": self.target, "scan": self.scan, "inside": self.inside,
-                "events": self.events, "pickup": self.pickup}
+        return {"target": self.door, "inside": self.inside, "events": self.events}

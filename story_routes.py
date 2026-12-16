@@ -104,7 +104,7 @@ class RecordedRoute:
             if api.getbottargetposition() is not None:
                 return True
             self.move_id = None
-            # A pickup may stream in while walking towards the recorded door.
+            # The quest marker may update while walking towards the recorded door.
             # Check completion against the original command before realigning.
             if distance > self.tolerance:
                 return self.fail(api, "движение прервано на точке " + str(self.index + 1))
