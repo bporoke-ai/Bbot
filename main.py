@@ -19,8 +19,7 @@ import rakbot
 import cbt_group
 import registry
 from resources import MIB, memory_budget, launch_headroom
-from proxy_check import local_test, configured_test
-from proxy_transport import format_proxy_status, parse_proxy
+from proxy_transport import parse_proxy
 from game_interaction import format_interaction_reply
 from rpc_analysis import format_analysis
 from story_log import story_infos, format_story_log
@@ -406,7 +405,7 @@ async def receive_proxy(update, context, value):
         return
     context.user_data.clear()
     await update.effective_chat.send_message(
-        "Адрес сохранён. Проверьте прокси и включите его вручную." if address else "Адрес удалён. Прокси выключен.",
+        "Адрес сохранён. Включите прокси вручную в настройках." if address else "Адрес удалён. Прокси выключен.",
         reply_markup=keyboard([[("↩ Настройки", "settings")]]),
     )
 
@@ -440,8 +439,6 @@ async def show_settings(update, context, toggle=False, tutorial_toggle=False):
     markup = keyboard([
         [("Прокси: " + ("🟢 ВКЛ" if enabled else "⚪ ВЫКЛ"), "settings:proxy")],
         [("✏️ Адрес прокси", "settings:proxy_address")],
-        [("🔍 Проверить прокси", "settings:proxy_check")],
-        [("🧪 Тестовый прокси", "settings:proxy_local")],
         [("Сюжет Дяди Славы · " + ("🟢 ВКЛ" if tutorial else "⚪ ВЫКЛ"), "settings:tutorial")],
         [("📝 Тексты", "settings:texts")],
         [("↩ Назад", "menu")],
@@ -464,7 +461,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update) or update.effective_chat is None or update.effective_chat.type != "private":
         return
     context.user_data.clear()
-    await show_screen(update, "🤖 Bbot · Киоск v4 · Сеть v2\n\nВыберите раздел:\n👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n⬆️ Level UP — с сюжетом или без него\n📊 Статус — управление и обучение", reply_markup=menu())
+    await show_screen(update, "🤖 Bbot · Киоск v4 · Сеть v3\n\nВыберите раздел:\n👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n⬆️ Level UP — с сюжетом или без него\n📊 Статус — управление и обучение", reply_markup=menu())
 
 
 async def begin_mode(update, context, mode):
@@ -1216,7 +1213,7 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
                         break
                     elif online_at is None:
                         retry = (details.get("proxy_status") or {}).get("announced_port")
-                        info["event"] = "повтор SOCKS5 с указанием UDP-порта" if retry else connecting
+                        info["event"] = "повтор подключения через SOCKS5" if retry else connecting
                         if loop.time() >= deadline:
                             entry["launch_timeout"] = True
                             break
@@ -1476,8 +1473,8 @@ def format_status(number, entry):
         lines.append("Выбор спавна: " + json.dumps(details["spawn_options"], ensure_ascii=False)[:500])
     failure = details.get("failure")
     proxy_status = details.get("proxy_status")
-    if entry.get("proxy") and proxy_status and (failure or {}).get("stage") != "open_connection_reply":
-        lines.append("SOCKS5 · " + format_proxy_status(proxy_status))
+    if entry.get("proxy") and proxy_status and proxy_status.get("http"):
+        lines.append(f"HTTP через SOCKS5 — {proxy_status['http']}")
     if isinstance(failure, dict):
         lines.append(f"Ошибка: {failure.get('stage', '?')} — {failure.get('reason', '?')}"[:350])
     if entry.get("launch_timeout"):
@@ -2029,29 +2026,6 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         context.user_data.clear()
         context.user_data["step"] = "proxy_address"
         await show_screen(update, "Введите адрес своего или доверенного SOCKS5-прокси: IP:порт либо socks5://логин:пароль@IP:порт. Для удаления — «Очистить». Telegram не является защищённым хранилищем паролей.", reply_markup=keyboard([[("↩ Назад", "settings")]]))
-    elif action in ("settings:proxy_check", "settings:proxy_local"):
-        context.user_data.clear()
-        if context.bot_data.get("proxy_check_running"):
-            await show_screen(update, "Проверка уже выполняется.", reply_markup=keyboard([[("↩ Настройки", "settings")]]))
-            return
-        local = action == "settings:proxy_local"
-        proxy = proxy_address() if not local else None
-        if not local and not proxy:
-            await show_screen(update, "Адрес не задан. Укажите доверенный прокси или выберите «Тестовый прокси».", reply_markup=keyboard([[("↩ Настройки", "settings")]]))
-            return
-        context.bot_data["proxy_check_running"] = True
-        try:
-            title = "🧪 Локальный тест SOCKS5" if local else "🔍 Проверка SOCKS5"
-            result = await asyncio.to_thread(local_test) if local else await asyncio.to_thread(configured_test, proxy)
-            note = ("Только localhost; внешний IP не меняется." if local else
-                    "Тест проверяет DNS через UDP (1.1.1.1:53). Прокси может блокировать DNS отдельно. "
-                    "Игровой порт проверяется при подключении бота.")
-            await show_screen(update, title + "\n\n" + "\n".join(result) + "\n\n" + note,
-                                           reply_markup=keyboard([[("↩ Настройки", "settings")]]))
-        except OSError:
-            await show_screen(update, "Не удалось запустить сетевой тест.", reply_markup=keyboard([[("↩ Настройки", "settings")]]))
-        finally:
-            context.bot_data.pop("proxy_check_running", None)
     elif action in ("settings:texts", "settings:text_list", "settings:text_interval", "settings:text_stop", "settings:text_auto"):
         await show_message_settings(update, context, action)
     elif action == "resources":

@@ -1,4 +1,4 @@
-"""SOCKS5 for Bbot's IPv4 destinations. Shared by diagnostics and the game worker."""
+"""SOCKS5 for Bbot's IPv4 destinations."""
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address, IPv6Address, ip_address
@@ -48,12 +48,6 @@ def parse_proxy(url):
     if len(user) > 255 or len(password) > 255:
         raise ValueError("SOCKS5 credentials too long")
     return ProxyConfig(host, parsed.port, user, password)
-
-
-def format_proxy_status(stats):
-    prefix = "Повтор с указанием порта. " if stats.get("announced_port") else ""
-    return (prefix + f"UDP отправлено {stats['sent']}, получено {stats['received']}, "
-            f"отброшено {stats['dropped']}. HTTP — {stats['http']}")
 
 
 def read_exact(sock, size):
@@ -110,17 +104,13 @@ def _reply(tcp, stage):
 
 
 @contextmanager
-def tunnel(config, timeout, *, target=None, progress=None, udp_port=0):
+def tunnel(config, timeout, *, target=None, udp_port=0):
     """CONNECT to target, or keep the UDP ASSOCIATE control channel open."""
     stage = "TCP-соединение"
     try:
         with socket.create_connection((config.host, config.port), timeout=timeout) as tcp:
-            if progress:
-                progress(stage)
             stage = "SOCKS5 / авторизация"
             _negotiate(tcp, config)
-            if progress:
-                progress(stage)
             if target is None:
                 stage = "UDP ASSOCIATE"
                 tcp.sendall(b"\x05\x03\x00" + _ipv4_address(("0.0.0.0", udp_port)))
@@ -183,22 +173,20 @@ class SocksUDP:
         self.tcp = self.udp = None
         self.sent = self.received = self.dropped = 0
 
-    def connect(self, progress=None):
+    def connect(self):
         if self.udp is not None:
             return True
         try:
-            return self._connect(progress)
+            return self._connect()
         except ProxyTimeout as exc:
             if self.announce_port or exc.stage != "UDP ASSOCIATE":
                 raise
             # No reply to the wildcard request. Its TCP stream is already
             # closed. Never retry an explicit refusal or an auth failure.
             self.announce_port = True
-            if progress:
-                progress("Повтор UDP ASSOCIATE с указанием порта после тайм-аута")
-            return self._connect(progress)
+            return self._connect()
 
-    def _connect(self, progress):
+    def _connect(self):
         with ExitStack() as sockets:
             # RFC 1928: an unknown source is all zeroes. Some relays need the
             # actual client port. Reserve it before the request, keep that socket.
@@ -208,7 +196,7 @@ class SocksUDP:
                 udp = sockets.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
                 udp.bind(("0.0.0.0", 0))
                 port = udp.getsockname()[1]
-            tcp, bound = sockets.enter_context(tunnel(self.config, self.timeout, progress=progress, udp_port=port))
+            tcp, bound = sockets.enter_context(tunnel(self.config, self.timeout, udp_port=port))
             peer = tcp.getpeername()[0]
             self.relay = relay_endpoint(bound, peer)
             if self.relay == self.target:
@@ -228,8 +216,6 @@ class SocksUDP:
             self._sockets = sockets.pop_all()
             self.tcp = tcp
             self.udp = udp
-        if progress:
-            progress("UDP ASSOCIATE")
         return True
 
     @property
