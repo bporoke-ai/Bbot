@@ -34,17 +34,56 @@ class ShopTests(unittest.TestCase):
         self.api.sendchat.assert_not_called()
         self.api.getbotvehicle.return_value["seat_id"] = 0
         with patch("time.monotonic", return_value=10) as clock:
-            self.assertIn("/e", engine(self.api, "enter_first"))
+            self.assertIn("жду", engine(self.api, "enter_first"))
+            self.api.sendchat.assert_not_called()
+            clock.return_value = 11.99
             self.assertIn("жду", engine(self.api, "drive_shop"))
-            clock.return_value += 2
+            self.api.sendchat.assert_not_called()
+            clock.return_value = 12
+            self.assertIn("отправлена", engine(self.api, "drive_shop"))
+            self.api.sendchat.assert_called_once_with("/e")
+            self.assertIn("жду", engine(self.api, "drive_shop"))
+            clock.return_value = 13
             self.assertIsNone(engine(self.api, "drive_shop"))
             self.assertIsNone(engine(self.api, "drive_style"))
         self.api.sendchat.assert_called_once_with("/e")
 
     def test_rejected_command_blocks_driving_without_spam(self):
         self.api.sendchat.return_value = False
-        for stage in ("enter_first", "drive_shop", "drive_shop"):
-            self.assertIn("ошибка", self.transport.first_engine(self.api, stage))
+        with patch("time.monotonic", return_value=10) as clock:
+            self.assertIn("жду", self.transport.first_engine(self.api, "enter_first"))
+            self.api.sendchat.assert_not_called()
+            clock.return_value = 12
+            for stage in ("enter_first", "drive_shop", "drive_shop"):
+                self.assertIn("ошибка", self.transport.first_engine(self.api, stage))
+        self.api.sendchat.assert_called_once_with("/e")
+
+    def test_engine_wait_restarts_if_driver_confirmation_is_lost(self):
+        engine = self.transport.first_engine
+        with patch("time.monotonic", return_value=0) as clock:
+            self.assertIn("жду", engine(self.api, "enter_first"))
+            clock.return_value = 1
+            self.api.getbotsyncstate.return_value = "onfoot"
+            self.assertIn("посадки", engine(self.api, "enter_first"))
+            clock.return_value = 5
+            self.api.getbotsyncstate.return_value = "vehicle"
+            self.assertIn("жду", engine(self.api, "drive_shop"))
+            clock.return_value = 6
+            self.api.getbotvehicle.return_value["seat_id"] = 1
+            self.assertIn("водителя", engine(self.api, "drive_shop"))
+            clock.return_value = 8
+            self.api.getbotvehicle.return_value["seat_id"] = 0
+            self.assertIn("жду", engine(self.api, "drive_shop"))
+            self.api.session.connected = False
+            self.assertIn("соединения", engine(self.api, "drive_shop"))
+            clock.return_value = 10
+            self.api.session.connected = True
+            self.assertIn("жду", engine(self.api, "drive_shop"))
+            clock.return_value = 11.99
+            self.assertIn("жду", engine(self.api, "drive_shop"))
+            self.api.sendchat.assert_not_called()
+            clock.return_value = 12
+            self.assertIn("отправлена", engine(self.api, "drive_shop"))
         self.api.sendchat.assert_called_once_with("/e")
 
     def test_no_pickup_while_moving_or_off_marker(self):

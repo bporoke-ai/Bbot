@@ -27,6 +27,7 @@ class StoryTransport:
     def __init__(self):
         self.before_call = None
         self.car = None
+        self.driver_confirmed_at = None
         self.engine_sent_at = None
         self.engine_status = None
         self.engine_error = None
@@ -34,22 +35,32 @@ class StoryTransport:
     def first_engine(self, api, stage):
         """Gate both GPS and recorded driving. /e toggles, so never retry blindly."""
         if stage not in ("enter_first", "drive_shop"):
+            self.driver_confirmed_at = None
             return None
         if api.getbotsyncstate() not in ("vehicle", "driver", "invehicle"):
+            self.driver_confirmed_at = None
             if self.engine_sent_at is None and (self.car or stage == "drive_shop"):
                 return "Двигатель · жду посадки за руль машины Дяди Славы"
             return None
         seat = api.getbotvehicle()
         if not self.car or not isinstance(seat, dict) or seat.get("vehicle_id") != self.car[0]:
+            self.driver_confirmed_at = None
             return "Двигатель · ID машины не совпадает с сюжетной"
         if seat.get("seat_id") != 0:
+            self.driver_confirmed_at = None
             return "Двигатель · персонаж не на месте водителя"
         if self.engine_error:
             return self.engine_error
         if self.engine_sent_at is None:
             if not api.session.connected:
+                self.driver_confirmed_at = None
                 return "Двигатель · нет соединения с игрой"
-            self.engine_sent_at = time.monotonic()
+            now = time.monotonic()
+            if self.driver_confirmed_at is None:
+                self.driver_confirmed_at = now
+            if now - self.driver_confirmed_at < 2.0:
+                return "Двигатель · за рулём, жду 2 секунды перед /e"
+            self.engine_sent_at = now
             try:
                 if api.sendchat("/e") is False:
                     raise ValueError("rejected")
