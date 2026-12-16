@@ -13,6 +13,9 @@ def task_key(text):
     return normalize(text).replace("ё", "е").replace("’", "'").replace("“", "'").replace("”", "'")
 
 OPTIONAL_TASKS = {
+    "start_engine": ({"enter_first"}, ("Заведите двигатель автомобиля",)),
+    # This same caption is also used after the second shop and after the mine.
+    "enter_style_car": ({"exit_shop"}, ("Сесть в автомобиль",)),
     "canister_use": ({"canister", "enter_shop"}, ("Использовать канистру с бензином", "Заправить автомобиль из канистры")),
     "repair_use": ({"repair_buy", "exit_second_shop", "enter_second_car"}, ("Использовать ремонтный набор", "Починить автомобиль ремонтным набором")),
 }

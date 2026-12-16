@@ -12,7 +12,7 @@ def location_lines(details, stage):
     lines = []
     if details.get("frozen") is True:
         lines.append("Пауза · сервер заблокировал управление")
-    if details.get("story_engine") and stage in ("enter_first", "drive_shop", "medkit_buy"):
+    if details.get("story_engine") and stage in ("enter_first", "start_engine", "drive_shop", "medkit_buy"):
         lines.append(clean(details["story_engine"]))
     if shop and stage in ("drive_shop", "medkit_buy", "enter_shop", "repair_buy"):
         if not shop.get("inside"):

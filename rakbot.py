@@ -26,7 +26,7 @@ from story_transport import ENTER_CAR, StoryTransport
 from story_routes import RecordedRoute
 from story_shop import SHOP_STAGES, ShopVisit
 from story_kiosk import (FOOD_GUIDE_ID, GUIDE_CLOSE_PACKET, KIOSK_GUIDE_INTERFACE, KioskRun,
-                         START as KIOSK_START, close_tutorial_guide, decode_food_rows)
+                         START as KIOSK_START, decode_food_rows)
 from story_gps import GPSFeed, DRIVE_TASKS, point as world_point
 from story_mine_adapter import MineAdapter
 from slava_routes import APPROACH_TASK, SpawnApproach
@@ -831,19 +831,15 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         with lock:
             if story_mode:
                 menus.receive(interface_id, data, InterfaceID)
-                if (interface_id == KIOSK_GUIDE_INTERFACE and menus.stage in ENTER_CAR | {"medkit_use"}
-                        and data.get("o") == 1 and data.get("id") not in (None, FOOD_GUIDE_ID, str(FOOD_GUIDE_ID))
-                        and not data.get("c") and set(data) == {"o", "id"}
-                        and type(data.get("id")) in (int, str)):
-                    menus.story_guide = data["id"]
-                elif interface_id == KIOSK_GUIDE_INTERFACE and (data.get("c") == 1 or data.get("o") == 1):
-                    menus.story_guide = None
+                if interface_id == KIOSK_GUIDE_INTERFACE:
+                    names[interface_id] = "Сюжетная подсказка"
             if kiosk_run is not None and interface_id == InterfaceID.NOTIFICATION:
                 kiosk_run.receive_notification(data)
             if (kiosk_run is not None and interface_id == InterfaceID.CALL_NOTIFICATION
                     and data.get("o") == 1):
                 observe_food_offer(data.get("s"))
-            if kiosk_run is not None and interface_id == KIOSK_GUIDE_INTERFACE:
+            if (kiosk_run is not None and interface_id == KIOSK_GUIDE_INTERFACE
+                    and (not story_mode or data.get("c") == 1 or str(data.get("id")) == str(FOOD_GUIDE_ID))):
                 guide_event = kiosk_run.receive_guide(data)
                 if guide_event:
                     tutorial_trace.append(clean(guide_event))
@@ -1638,7 +1634,27 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             with lock:
                                 note("Пролог: ошибка подтверждения (" + type(exc).__name__ + ")")
                 manual = manual_control_pending()
-                routed = tutorial and update_approach(bot.api, auth_state, manual)
+                # A guide may cover a dialog or freeze the player. Answer it before
+                # the normal movement/dialog gates, without holding the callback lock.
+                prompt = None
+                if (story_mode and story_started and world_seen and story_guard.allowed
+                        and not story_disconnected and bot.session.connected and not manual
+                        and tutorial_walk_state != "manual_stage" and auth_state in ("authenticated", "submitted")):
+                    with lock:
+                        prompt = menus.next_prompt()
+                        if prompt:
+                            prompt.sent = True
+                    if prompt and menus.prompts.get(prompt.kind) is prompt:
+                        try:
+                            ok = prompt.send(bot.api) is not False
+                            line = prompt.label + (" · отправлено" if ok else " · отклонено")
+                        except Exception as exc:
+                            line = prompt.label + " · ошибка " + type(exc).__name__
+                        with lock:
+                            tutorial_trace.append(line)
+                            story_actions.status = line
+                modal = prompt is not None and prompt.kind in ("guide", "call")
+                routed = tutorial and not modal and update_approach(bot.api, auth_state, manual)
                 video_busy = False
                 trip_status = door_target = None
                 if story_mode:
@@ -1647,6 +1663,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         live_road = story_gps_feed.race is not None
                         shop_goal = story_gps_feed.snapshot()["goal"] if video_stage == "drive_shop" else None
                         video_ready = (video_stage is not None and not story_disconnected and not manual
+                                       and not (prompt and prompt.kind == "guide")
                                        and tutorial_walk_state != "manual_stage" and frozen is False
                                        and not (tutorial_npc or npc_keys or menus.menu or spawn_options is not None)
                                        and auth_state in ("authenticated", "submitted"))
@@ -1703,7 +1720,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             tutorial_walk_state = "manual_stage"
                             if tutorial_npc is not None:
                                 tutorial_npc_answered = (tutorial_npc[0], tutorial_npc[1])
-                elif (tutorial
+                elif (tutorial and not modal
                       and (not story_mode or (story_started and world_seen and story_guard.allowed))
                       and auth_state in ("authenticated", "submitted")):
                     with lock:
@@ -1796,7 +1813,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 if tutorial:
                     with lock:
                         current = kiosk_run
-                        enabled = (current is not None and not manual and tutorial_walk_state != "manual_stage"
+                        enabled = (current is not None and not modal and not manual and tutorial_walk_state != "manual_stage"
                                    and auth_state in ("authenticated", "submitted") and bot.session.connected
                                    and not story_disconnected and not manual_control_pending()
                                    and (not story_mode or (story_started and world_seen and story_guard.allowed
@@ -1847,7 +1864,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             story_actions.gps.stop(bot.api)
                     except Exception as exc:
                         story_actions.status = "GPS: ошибка остановки " + type(exc).__name__
-                if (story_mode and not story_disconnected and story_started and world_seen
+                if (story_mode and not modal and not story_disconnected and story_started and world_seen
                         and story_guard.allowed and auth_state in ("authenticated", "submitted")
                         and not manual and not manual_control_pending() and tutorial_walk_state != "manual_stage"
                         and menus.stage != "kiosk"):
@@ -1856,8 +1873,6 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         action_labels = list(nearby_labels)
                         action_checkpoint = checkpoint
                         action_icons = dict(map_icons) if menus.stage in ENTER_CAR | {"parking"} else {}
-                        story_guide = menus.story_guide
-                        slava_call = menus.slava_call
                         action_inventory = menus.inventory
                         action_cases = menus.cases
                         action_prizes = menus.prizes
@@ -1888,17 +1903,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         else:
                             sync = action_api.getbotsyncstate()
                             can_walk = action_frozen is False and sync == "onfoot"
-                            if slava_call is not None and "slava_call" not in story_actions.sent:
-                                action_note = story_actions._once("slava_call",
-                                    lambda: menus.stage == action_stage and menus.slava_call == slava_call
-                                    and action_api.send_call_notification_response(notification_type=slava_call, button=1),
-                                    "Ответ на звонок Дяди Славы")
-                            elif story_guide is not None and "story_guide" not in story_actions.sent:
-                                action_note = story_actions._once("story_guide",
-                                    lambda: menus.stage == action_stage and menus.story_guide == story_guide
-                                    and close_tutorial_guide(action_api),
-                                    "Закрытие сюжетной подсказки")
-                            elif video_busy and action_stage == video_stage:
+                            if video_busy and action_stage == video_stage:
                                 if trip_status:
                                     story_actions.status = trip_status
                                 elif recording.failed:
@@ -2121,8 +2126,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                               or callable(getattr(bot.api, "get_story_mine_state", None))))
             moving = ((walker is not None and walker.walking) or approach.move_id is not None
                       or (kiosk_run is not None and kiosk_run.move_id is not None))
-            if story_mode and (kiosk_run is not None or story_actions.gps.owned or recording.move_id is not None or
-                               menus.stage in ENTER_CAR | {"parking", "approach", "return_first"}):
+            if story_mode and (kiosk_run is not None or story_actions.gps.owned or recording.move_id is not None
+                               or menus.next_prompt() is not None or
+                               menus.stage in ENTER_CAR | {"parking", "approach", "return_first", "start_engine",
+                                                           "medkit_buy", "medkit_use"}):
                 moving = True
             time.sleep(0.05 if mine_poll else 0.1 if moving else 1)
         report("stopped")

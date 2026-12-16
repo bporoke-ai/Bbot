@@ -7,13 +7,33 @@ from story_routes import routes
 
 SHOP_STAGES = {"drive_shop": "drive_shop", "medkit_buy": "drive_shop",
                "enter_shop": "enter_shop", "repair_buy": "enter_shop"}
+MEDKIT_COUNTER = (1547.13, 414.24, 1001.04)
+
+
+def counter_pickup(api, pos):
+    """Find the streamed goods counter, never the exit or a recorded session ID."""
+    if math.dist(pos, MEDKIT_COUNTER) > 1.5:
+        return None
+    matches = []
+    for key, row in api.getallpickups().items():
+        if (type(key) is not int or key < 0 or not isinstance(row, dict)
+                or row.get("model_id") != 1314 or row.get("spawn_type") != 23):
+            continue
+        xyz = point([row.get(axis) for axis in "xyz"])
+        if xyz and math.dist(xyz, MEDKIT_COUNTER) <= 0.8 and math.dist(xyz, pos) <= 1.5:
+            matches.append(key)
+    return matches[0] if len(matches) == 1 else None
 
 
 class ShopVisit:
     def __init__(self, entrance, *, position=None, goal=None):
         self.entrance = entrance
         self.door = tuple(routes()[entrance + ".walk"]["points"][-1])
-        if (entrance == "drive_shop" and position and goal and math.dist(position, self.door) > 15
+        # The GPS first marks the parking place. Only the later marker at the
+        # glass doors can refine the on-foot destination on this route.
+        if entrance == "drive_shop" and goal and math.dist(goal, self.door) <= 1:
+            self.door = (*goal[:2], self.door[2])
+        elif (entrance == "drive_shop" and position and goal and math.dist(position, self.door) > 15
                 and math.dist(position, goal) <= 15 and abs(position[2] - goal[2]) < 3):
             self.door = (*goal[:2], position[2])
         self.target = self.door
@@ -46,6 +66,7 @@ class ShopVisit:
             self.pickup = None
             return
         self.pickup = None
+        self.target = self.door
         if len(matches) == 1:
             self.pickup, xyz = matches[0]
             self.target = (*xyz[:2], self.door[2])

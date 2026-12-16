@@ -11,17 +11,21 @@ from story_gps import LiveGPSDriver
 from story_mine import MineController
 from story_kiosk import GUIDE_MENU_WAIT, FOOD_GUIDE_ID, HINT_BUTTONS, KIOSK_GUIDE_INTERFACE, PRICE, food_choice, food_dialog_row, hint_button
 from story_interfaces import MenuControls
+from story_shop import counter_pickup
 
 BUY_TASKS = {"medkit_buy": ("аптечка",),
              "repair_buy": ("ремонтный набор",)}
 DRIVE_TASKS = {"drive_shop", "drive_style", "drive_fuel", "leave_fuel",
                "drive_arzamas", "drive_mine", "return_final"}
 SHOP_TITLE = "магазин 24/7"
+MEDKIT_ID = 22
+MEDKIT_PRICE = 300
 STAGE_STATUS = {
     "approach": "Ищу Дядю Славу на спавне",
     "kiosk": "Ищу киоск рядом со спавном",
     "return_first": "Возвращаюсь к Дяде Славе",
     "parking": "Ищу метку парковки",
+    "start_engine": "Жду посадки за руль для запуска двигателя",
     "medkit_buy": "Ищу прилавок с аптечкой в 24/7",
     "repair_buy": "Ищу прилавок с ремонтным набором в 24/7",
     "enter_shop": "Ищу вход в 24/7",
@@ -37,18 +41,34 @@ STAGE_STATUS = {
     "exit_mine": "Ищу выход из шахты",
     "gift": "Жду учебный подарок или список кейсов",
 }
-for car_stage in ("enter_first", "enter_second_car", "enter_return_car"):
+for car_stage in ("enter_first", "enter_style_car", "enter_second_car", "enter_return_car"):
     STAGE_STATUS[car_stage] = "Нужна посадка в сюжетный автомобиль"
 
 ITEM_TASKS = {"medkit_use": ("medkit", "аптечка"),
               "canister_use": ("canister_item", "канистра с бензином"),
               "repair_use": ("repair_item", "ремонтный набор")}
 
+
+def packed_medkit(items):
+    """Interface 33 sends five integers per item. Slot is field 3, not the row index."""
+    if not items or len(items) % 5 or any(type(v) is not int for v in items):
+        return None
+    slots = items[2::5]
+    if min(slots) < 0 or len(set(slots)) != len(slots):
+        return None
+    matches = [i for i in range(0, len(items), 5) if items[i] == MEDKIT_ID]
+    if len(matches) != 1 or items[matches[0] + 1] <= 0:
+        return None
+    return MEDKIT_ID, items[matches[0] + 2]
+
+
 def named_inventory_item(items, name, cfg):
     """Use only a unique server-provided name and explicit id/slot fields,
     or an independently verified item mapping. No icon/slot guessing."""
     if not isinstance(items, list):
         return None
+    if name == "аптечка" and items and not isinstance(items[0], dict):
+        return packed_medkit(items)
     if isinstance(cfg, dict) and type(cfg.get("id")) is int:
         id_key, slot_key = cfg.get("id_key"), cfg.get("slot_key")
         if not isinstance(id_key, str) or not isinstance(slot_key, str):
@@ -142,6 +162,8 @@ def dialog_choice(stage, dialog, food_max_cost=100):
                 if not line.startswith(product + " "):
                     continue
                 price = PRICE.fullmatch(line[len(product):].strip())
+                if stage == "medkit_buy" and (not price or int(price[1]) != MEDKIT_PRICE):
+                    return None
                 if price and int(price[1]) > 0:
                     matches.append(i)
         if len(matches) == 1:
@@ -250,6 +272,8 @@ class StoryActions:
         self.kiosk_delivered = None
         self.case_requested = False
         self.case_collected = False
+        self.inspected_inventory = None
+        self.reopen_inventory_at = None
         self.disconnected = False
 
     @classmethod
@@ -272,6 +296,7 @@ class StoryActions:
             self.stage = stage
             self.sent = self.sent_by_stage.setdefault(stage, set())
             self.route = None
+            self.inspected_inventory = self.reopen_inventory_at = None
             self.status = STAGE_STATUS.get(stage, "Жду метку задания")
             if stage in ("approach", "return_first") and self.order_file is not None:
                 self.order_file.unlink(missing_ok=True)
@@ -347,8 +372,12 @@ class StoryActions:
         if self.disconnected or stage not in BUY_TASKS or not ready or not valid_point(position):
             return None
         self.enter(stage)
-        if "dialog" in self.sent or api.getbottargetposition() is not None:
+        if "dialog" in self.sent or "shop" in self.sent or api.getbottargetposition() is not None:
             return None
+        if stage == "medkit_buy":
+            pickup = counter_pickup(api, position)
+            if pickup is not None:
+                return self._once("shop", lambda: api.SendPickup(pickup), "Открытие 24/7 у прилавка")
         # The command is visible on the counter's 3D label at 02:01 of part 1.
         counters = [l["position"] for l in labels if isinstance(l, dict)
                     and clean(l.get("text")) in ("список товаров введите /buy", "список товаров введите: /buy")
@@ -369,16 +398,39 @@ class StoryActions:
         if self.disconnected or stage not in ITEM_TASKS:
             return None
         self.enter(stage)
+        config_key, name = ITEM_TASKS[stage]
+        if "use_" + config_key in self.sent:
+            return None
+        if stage == "medkit_use" and "inventory_inspect" in self.sent:
+            if self.reopen_inventory_at is None:
+                return None
+            if "inventory_reopen" not in self.sent:
+                if time.monotonic() < self.reopen_inventory_at:
+                    return None
+                self.inspected_inventory = items
+                return self._once("inventory_reopen", api.open_inventory, "Повторное открытие инвентаря")
+            if not inventory_open or items is self.inspected_inventory:
+                return None  # Never use the slot from the first window.
         if not inventory_open:
             return self._once("inventory_open", api.open_inventory, "Открытие инвентаря")
-        config_key, name = ITEM_TASKS[stage]
         match = named_inventory_item(items, name, self.config.get(config_key))
         if match is None:
             self.status = "Нет однозначной записи предмета: " + name
             return None
         item_id, slot = match
-        return self._once("use_"+config_key, lambda: api.inventory_action(item_id,19,position=slot),
-                          "Использование: "+name)
+        if stage == "medkit_use" and type(items[0]) is int:
+            # 1000164315, 00:38–00:47: inspect, close, open again and use.
+            if "inventory_open" in self.sent and "inventory_inspect" not in self.sent:
+                def inspect():
+                    if api.send_json(33, {"t": 16}) is False:
+                        return False
+                    self.reopen_inventory_at = time.monotonic() + 2.28
+                    return True
+                return self._once("inventory_inspect", inspect, "Осмотр аптечки и закрытие инвентаря")
+            return self._once("use_medkit", lambda: api.inventory_action(
+                item_id, 19, position=slot, old_position=slot), "Использование аптечки")
+        return self._once("use_" + config_key, lambda: api.inventory_action(item_id, 19, position=slot),
+                          "Использование: " + name)
 
     def tick_food(self, api, stage, menu):
         if self.disconnected or stage != "kiosk" or not isinstance(menu, list):

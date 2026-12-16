@@ -1,8 +1,11 @@
 import unittest
 from unittest.mock import Mock, patch
 
+from story_actions import StoryActions, dialog_choice, named_inventory_item
+from story_guard import MILESTONES, StoryGuard
 from story_log import format_story_log
-from story_shop import ShopVisit
+from story_routes import routes
+from story_shop import ShopVisit, counter_pickup
 from story_transport import StoryTransport
 
 
@@ -47,6 +50,99 @@ class ShopTests(unittest.TestCase):
             self.assertIsNone(engine(self.api, "drive_shop"))
             self.assertIsNone(engine(self.api, "drive_style"))
         self.api.sendchat.assert_called_once_with("/e")
+
+    def test_recorded_engine_prompt_requires_driver_and_next_task(self):
+        engine = self.transport.first_engine
+        with patch("time.monotonic", return_value=0) as clock:
+            engine(self.api, "enter_first")
+            clock.return_value = 1
+            engine(self.api, "start_engine")
+            clock.return_value = 5.52
+            engine(self.api, "start_engine")
+            self.api.sendchat.assert_not_called()
+            clock.return_value = 5.54
+            engine(self.api, "start_engine")
+            clock.return_value = 10
+            self.assertIn("жду задание", engine(self.api, "start_engine"))
+            self.assertIsNone(engine(self.api, "drive_shop"))
+        self.api.sendchat.assert_called_once_with("/e")
+
+    def test_two_new_tasks_are_scoped_to_their_predecessors(self):
+        guard = StoryGuard()
+        guard.observe("Заведите двигатель автомобиля")
+        self.assertFalse(guard.allowed)
+        for index, stage in enumerate(MILESTONES):
+            guard.observe(stage["task"])
+            self.assertTrue(guard.allowed)
+            self.assertEqual(guard.snapshot()["stage_id"], stage["id"])
+            if index in (4, 8):
+                task, expected = (("Заведите двигатель автомобиля", "start_engine") if index == 4
+                                  else ("Сесть в автомобиль", "enter_style_car"))
+                for _ in range(2):
+                    guard.observe(task)
+                    self.assertEqual(guard.snapshot()["stage_id"], expected)
+                    self.assertTrue(guard.allowed)
+
+    def test_recorded_stop_door_and_counter(self):
+        drive = routes()["drive_shop.vehicle"]["points"]
+        self.assertEqual(drive[0], [2750.61, -2419.57, 20.90])
+        self.assertEqual(drive[-1], [2307.49, -1916.67, 21.04])
+        self.assertEqual(self.door, (2310.35, -1911.83, 22.01))
+        self.assertEqual(routes()["medkit_buy.walk"]["points"][-1], [1547.72, 414.56, 1001.04])
+        for key in ("drive_shop.vehicle", "drive_shop.walk", "medkit_buy.walk"):
+            self.assertEqual(routes()[key]["part"], "PCAPdroid")
+        self.assertEqual(ShopVisit("drive_shop", position=drive[-1], goal=(2307.18, -1918.46, 21)).door,
+                         self.door)
+        marker = (2310.50, -1911.68, 22.01)
+        self.assertEqual(ShopVisit("drive_shop", position=drive[-1], goal=marker).door, marker)
+
+    def test_counter_needs_one_live_pickup_and_never_repeats(self):
+        position = (1547.72, 414.56, 1001.04)
+        row = dict(x=1547.13, y=414.24, z=1001.04, model_id=1314, spawn_type=23)
+        actions = StoryActions()
+        for options in ({1: dict(row, model_id=19132)}, {1: row, 2: row}, {1: dict(row, z=999)}):
+            self.api.getallpickups.return_value = options
+            self.assertIsNone(counter_pickup(self.api, position))
+        self.api.getallpickups.return_value = {404: row}
+        self.assertIsNone(counter_pickup(self.api, self.door))
+        for _ in range(2):
+            actions.tick_shop(self.api, "medkit_buy", [], position, True)
+        self.api.SendPickup.assert_called_once_with(404)
+        self.api.sendchat.assert_not_called()
+
+    def test_medkit_row_is_selected_by_name_and_price(self):
+        dialog = dict(dialog_id=0, dialog_style=4, dialog_title="{0099FF}Магазин 24/7",
+                      dialog_button1="Купить", dialog_button2="")
+        for price in ("300 руб", "300 BC", "3000 руб", "0 руб"):
+            dialog["dialog_info"] = "1. Аптечка\t{00CC00}" + price + "\n2. Букет цветов\t150 руб"
+            expected = {"r": 1, "l": 0} if price == "300 руб" else None
+            self.assertEqual(dialog_choice("medkit_buy", dialog), expected)
+
+    def test_packed_inventory_requires_a_unique_live_slot(self):
+        medkit = [22, 1, 3, 0, 0]
+        self.assertEqual(named_inventory_item([58, 1, 0, 0, 0] + medkit, "аптечка", None), (22, 3))
+        for items in ([], medkit[:-1], medkit + [22, 2, 1, 0, 0], medkit + [58, 1, 3, 0, 0],
+                      [22, 0, 1, 0, 0], [22, 1, -1, 0, 0], [22, 1, True, 0, 0], [58, 22, 1, 0, 0]):
+            self.assertIsNone(named_inventory_item(items, "аптечка", None))
+
+    def test_no_use_of_stale_inventory_or_repeat_after_close_error(self):
+        for ok in (True, False):
+            actions = StoryActions()
+            items = [22, 1, 1, 0, 0]
+            self.api.reset_mock()
+            self.api.send_json.return_value = ok
+            with patch("time.monotonic", return_value=0) as clock:
+                actions.tick_inventory(self.api, "medkit_use", None, False)
+                actions.tick_inventory(self.api, "medkit_use", items, True)
+                clock.return_value = 2
+                actions.tick_inventory(self.api, "medkit_use", items, True)
+                self.api.open_inventory.assert_called_once()
+                clock.return_value = 3
+                for _ in range(5):
+                    actions.tick_inventory(self.api, "medkit_use", items, True)
+            self.assertEqual(self.api.open_inventory.call_count, 2 if ok else 1)
+            self.api.send_json.assert_called_once_with(33, {"t": 16})
+            self.api.inventory_action.assert_not_called()
 
     def test_rejected_command_blocks_driving_without_spam(self):
         self.api.sendchat.return_value = False
@@ -108,7 +204,7 @@ class ShopTests(unittest.TestCase):
         details = {"story_shop": self.visit.snapshot(), "story_progress": {"stage_id": "drive_shop"},
                    "story_action_status": status, "character": {"position": self.door, "interior": 0}}
         log = format_story_log(1, {"online": True}, details, True)
-        for word in ("ID 81", "интерьер 0", "вход не подтверждён", "14 с", "0.00 м", "2310.62"):
+        for word in ("ID 81", "интерьер 0", "вход не подтверждён", "14 с", "0.00 м", "2310.35"):
             self.assertIn(word, log)
 
     def test_no_arbitrary_pickup_or_repeat_if_ambiguous(self):

@@ -5,7 +5,10 @@ import time
 from story_gps import point
 from story_kiosk import START
 
-ENTER_CAR = {"enter_first", "enter_second_car", "enter_return_car"}
+ENTER_CAR = {"enter_first", "enter_style_car", "enter_second_car", "enter_return_car"}
+ENGINE_STAGES = {"enter_first", "start_engine", "drive_shop"}
+# From the driver prompt to the single /e in 1000164314 (81.548 to 86.082 in the capture).
+ENGINE_PROMPT_DELAY = 4.53
 # Standing position at the parking prompt, part 1, 00:36.
 PARKING = (2747.90, -2424.08, 21.83)
 
@@ -28,18 +31,19 @@ class StoryTransport:
         self.before_call = None
         self.car = None
         self.driver_confirmed_at = None
+        self.engine_prompt_seen = False
         self.engine_sent_at = None
         self.engine_status = None
         self.engine_error = None
 
     def first_engine(self, api, stage):
         """Gate both GPS and recorded driving. /e toggles, so never retry blindly."""
-        if stage not in ("enter_first", "drive_shop"):
+        if stage not in ENGINE_STAGES:
             self.driver_confirmed_at = None
             return None
         if api.getbotsyncstate() not in ("vehicle", "driver", "invehicle"):
             self.driver_confirmed_at = None
-            if self.engine_sent_at is None and (self.car or stage == "drive_shop"):
+            if self.engine_sent_at is None and (self.car or stage != "enter_first"):
                 return "Двигатель · жду посадки за руль машины Дяди Славы"
             return None
         seat = api.getbotvehicle()
@@ -56,10 +60,13 @@ class StoryTransport:
                 self.driver_confirmed_at = None
                 return "Двигатель · нет соединения с игрой"
             now = time.monotonic()
-            if self.driver_confirmed_at is None:
+            if self.driver_confirmed_at is None or (stage == "start_engine" and not self.engine_prompt_seen):
                 self.driver_confirmed_at = now
-            if now - self.driver_confirmed_at < 2.0:
-                return "Двигатель · за рулём, жду 2 секунды перед /e"
+            if stage == "start_engine":
+                self.engine_prompt_seen = True
+            delay = ENGINE_PROMPT_DELAY if stage == "start_engine" else 2.0
+            if now - self.driver_confirmed_at < delay:
+                return f"Двигатель · за рулём, жду {delay:g} с перед /e"
             self.engine_sent_at = now
             try:
                 if api.sendchat("/e") is False:
@@ -69,6 +76,8 @@ class StoryTransport:
                 return self.engine_error
             self.engine_status = f"Машина ID {self.car[0]} · за рулём, команда /e отправлена"
             return self.engine_status
+        if stage == "start_engine":
+            return "Двигатель · /e отправлена, жду задание ехать в 24/7"
         if time.monotonic() - self.engine_sent_at < 1:
             return "Двигатель · /e отправлена, жду перед выездом"
         return None
@@ -114,7 +123,13 @@ class StoryTransport:
             if (type(key) is not int or key <= 0 or not location or math.dist(pos, location) > 20
                     or abs(pos[2] - location[2]) > 3 or vehicle.get("vehicle_id") != key):
                 continue
-            if self.car is not None:
+            if stage == "enter_style_car" and self.car is not None:
+                # On returning from the first interior the same car can have a new
+                # stream ID. Require its model and the current quest marker.
+                if (not self.car[1] or vehicle.get("model_id") != self.car[1]
+                        or not any(math.dist(location, p) <= 2.5 for p in pins)):
+                    continue
+            elif self.car is not None:
                 if (key, vehicle.get("model_id")) != self.car:
                     continue
             elif stage == "enter_first":

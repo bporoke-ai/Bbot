@@ -1,13 +1,39 @@
 """Stage-scoped snapshots for menus which have no dedicated PyRakBR callback."""
 import time
+from dataclasses import dataclass, field
 
 from story_guard import task_key
+from story_kiosk import FOOD_GUIDE_ID, GUIDE_ID, KIOSK_GUIDE_INTERFACE, close_tutorial_guide
 
 TITLES = {
     "drive_style": {"стайлинг центр", "стайлинг-центр"},
     "refuel": {"заправка", "азс"},
     "uniform": {"раскопка руды"},
 }
+
+CALLERS = {
+    "дядя слава": ("Дяди Славы", ("звонок дяди славы",)),
+    "дядя михалыч": ("Дяди Михалыча", ("звонок дяди михалыча", "звонок михалыча")),
+    "михалыч": ("Михалыча", ("звонок дяди михалыча", "звонок михалыча")),
+}
+STORY_NOTICES = {"цель изменена", "прогресс сохранен",
+                  "вы использовали аптечку. здоровье пополнено на 60 единиц"}
+
+
+@dataclass
+class StoryPrompt:
+    kind: str
+    label: str
+    values: tuple
+    sent: bool = field(default=False, compare=False)
+
+    def send(self, api):
+        if self.kind == "guide":
+            return close_tutorial_guide(api)
+        if self.kind == "call":
+            return api.send_call_notification_response(notification_type=self.values[0], button=1)
+        source, button = self.values
+        return api.send_notification_response(c=13, notification_type=1, notification_s=source, button=button)
 
 
 class StoryMenus:
@@ -17,8 +43,7 @@ class StoryMenus:
 
     def reset(self):
         self.menu = self.source = None
-        self.story_guide = None
-        self.slava_call = None
+        self.prompts = {}
         self.rewards = []
         self.cases = []
         self.prizes = []
@@ -26,22 +51,103 @@ class StoryMenus:
 
     def enter(self, stage):
         if self.stage != stage:
+            # The car guide is sent just BEFORE the task changes from parking
+            # to boarding. The medkit guide arrives while still on medkit_buy.
+            guide = self.prompts.get("guide")
             self.reset()
             self.stage = stage
+            if stage and guide is not None and not guide.sent:
+                self.prompts["guide"] = guide
+
+    @property
+    def slava_call(self):
+        call = self.prompts.get("call")
+        return call.values[0] if call else None
+
+    def _show(self, key, label, *values):
+        # Duplicate open packets are common. A close followed by a new open,
+        # a new guide ID, or the next page must each get their own response.
+        prompt = StoryPrompt(key, label, values)
+        if self.prompts.get(key) != prompt:
+            self.prompts[key] = prompt
+
+    def next_prompt(self):
+        for name in ("guide", "call", "notice_2", "notice_1", "notice_0"):
+            prompt = self.prompts.get(name)
+            if prompt and not prompt.sent:
+                return prompt
+        return None
+
+    def _notice(self, data, closed):
+        # Several banners can coexist. Acknowledge only the known FTUE text,
+        # never the affirmative button on a purchase or skip-quest offer.
+        button, source = data.get("b"), data.get("s")
+        if closed and button is None:
+            for key in list(self.prompts):
+                if key.startswith("notice_"):
+                    self.prompts.pop(key)
+            return
+        if type(button) is not int or button not in (0, 1, 2):
+            return
+        key = f"notice_{button}"
+        if closed:
+            self.prompts.pop(key, None)
+            return
+        if data.get("o") != 1:
+            return
+        text = task_key(data.get("i")).rstrip(".")
+        engine = (self.stage in ("enter_first", "start_engine") and data.get("t") == 5
+                  and data.get("k") == ">>" and text == "двигатель автомобиля выключен")
+        info = data.get("t") == 3 and not data.get("k") and text in STORY_NOTICES
+        if type(source) is int and (engine or info):
+            self._show(key, "Закрытие подсказки · " + text, source, button)
+        else:
+            self.prompts.pop(key, None)
+
+    def _receive_prompt(self, interface, data, ids, closed):
+        if not self.stage:
+            return
+        opening = data.get("o") == 1 and not data.get("c")
+        if interface == KIOSK_GUIDE_INTERFACE:
+            if closed:
+                live = self.prompts.get("guide")
+                if live and ("id" not in data or str(data["id"]) == live.values[0]):
+                    self.prompts.pop("guide")
+            elif opening:
+                key, page = data.get("id"), data.get("page", 0)
+                # The kiosk tracks its own close and food-menu retries.
+                if self.stage == "kiosk" and str(key) == str(FOOD_GUIDE_ID):
+                    self.prompts.pop("guide", None)
+                    return
+                if ((type(key) is int and 0 <= key < 2**31 or isinstance(key, str) and GUIDE_ID.fullmatch(key))
+                        and type(page) is int and page >= 0):
+                    self._show("guide", f"Закрытие подсказки {key}", str(key), page)
+                else:
+                    self.prompts.pop("guide", None)
+        elif interface == getattr(ids, "CALL_NOTIFICATION", None):
+            if not (opening or closed):
+                return
+            caller = CALLERS.get(task_key(data.get("h")))
+            text = task_key(data.get("s")).replace("звонок от ", "звонок ")
+            if (opening and self.stage != "kiosk" and caller and task_key(data.get("b")) == "ответить"
+                    and any(s in text for s in caller[1])
+                    and type(data.get("t")) is int and data["t"] >= 0):
+                self._show("call", "Ответ на звонок " + caller[0], data["t"])
+            else:
+                self.prompts.pop("call", None)
+        elif interface == getattr(ids, "NOTIFICATION", None):
+            self._notice(data, closed)
 
     def receive(self, interface, data, ids):
         closed = data.get("c") == 1 and data.get("o") != 1
-        if interface == getattr(ids, "CALL_NOTIFICATION", None):
-            if closed or data.get("o") == 1:
-                self.slava_call = None
-            if (self.stage in ("exit_shop", "drive_style", "exit_second_shop", "enter_second_car",
-                               "exit_mine", "enter_return_car", "return_final")
-                    and not closed and data.get("o") == 1 and task_key(data.get("h")) == "дядя слава"
-                    and task_key(data.get("b")) == "ответить" and "звонок дяди славы" in task_key(data.get("s"))
-                    and type(data.get("t")) is int and data["t"] >= 0):
-                self.slava_call = data["t"]
-        if interface == ids.INVENTORY and (closed or data.get("t") in (16, 34)):
-            self.inventory = None
+        self._receive_prompt(interface, data, ids, closed)
+        if interface == ids.INVENTORY:
+            if closed or data.get("t") in (16, 34):
+                self.inventory = None
+            elif data.get("o") == 1:
+                items = data.get("it")
+                self.inventory = (list(items) if data.get("i", 0) == 0 and isinstance(items, list)
+                                  and self.stage in ("medkit_use", "canister_use", "repair_use") else None)
         elif interface == ids.REWARD and closed:
             self.rewards = []
         elif interface == ids.CASES and self.stage == "gift":
