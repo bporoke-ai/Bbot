@@ -4,7 +4,7 @@ from pathlib import Path
 from core.http_ping import HttpPrePing
 from samp.proxy import ProxyManager
 
-from proxy_transport import ProxyAuthError, ProxyError, ProxyTimeout, SocksUDP, format_proxy_status, parse_proxy, tunnel
+from proxy_transport import ProxyAuthError, ProxyError, ProxyTimeout, SocksUDP, parse_proxy, tunnel
 
 
 # PyRakBR's Bot does not pass http_server_names to SampSession. Keep the
@@ -122,14 +122,6 @@ class GameProxy(ProxyManager):
         http = self.http_code or ("получен ответ" if self.session.http_pre_ping.ok else str(self.http_error or "нет ответа"))
         return {"http": http, "sent": udp.sent, "received": udp.received, "dropped": udp.dropped,
                 "announced_port": udp.announce_port}
-
-    def timeout_reason(self):
-        stats = self.snapshot()
-        if not stats:
-            return "Нет ответа от сервера через SOCKS5"
-        if self.transport.silent:
-            return "Нет UDP-ответа от игры. " + format_proxy_status(stats)
-        return "Сервер не подтвердил подключение через SOCKS5. " + format_proxy_status(stats)
 
     def close(self):
         if self.transport is not None:

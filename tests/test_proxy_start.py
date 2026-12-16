@@ -17,7 +17,6 @@ URL = "socks5://alice:p%40ss@1.1.1.1:1080"
 class ProxyStartTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.m = load_handlers()
-        self.m.configured_test = Mock(side_effect=AssertionError("DNS is a manual diagnostic only"))
         self.m.resource_snapshot = Mock(return_value=None)
         self.m.asyncio = NS(get_running_loop=asyncio.get_running_loop,
                             to_thread=AsyncMock(side_effect=lambda fn, *args: fn(*args)))
@@ -43,12 +42,31 @@ class ProxyStartTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(url=url), self.assertRaises(ValueError):
                 self.m.normalize_proxy(url)
 
+    async def test_proxy_settings_no_longer_offer_or_run_probes(self):
+        self.m.load_settings = Mock(return_value={"proxy": True, "proxy_address": URL})
+        self.m.show_screen = AsyncMock()
+        self.m.allowed = Mock(return_value=True)
+        ctx = NS(user_data={}, bot_data=self.shared)
+        query = NS(answer=AsyncMock())
+        update = NS(callback_query=query, effective_chat=NS(type="private"))
+        await self.m.show_settings(update, ctx)
+        rows = self.m.show_screen.await_args.kwargs["reply_markup"]
+        actions = {action for row in rows for _, action in row}
+        self.assertIn("settings:proxy", actions)
+        self.assertIn("settings:proxy_address", actions)
+        for action in ("settings:proxy_check", "settings:proxy_local"):
+            self.assertNotIn(action, actions)
+            query.data = action  # Old Telegram messages can still contain these buttons.
+            await self.m.button_callback(update, ctx)
+        self.m.asyncio.to_thread.assert_not_awaited()
+        self.launch.assert_not_called()
+
     async def test_start_uses_actual_worker_instead_of_requiring_public_dns(self):
         self.status.write_text('{"state":"authenticated"}')
         self.process.poll.return_value = None
         await self.m.run_batch(self.shared, [("Demo_Test", "example")], "192.0.2.9", 5125,
                                "existing", self.progress, proxy=URL)
-        self.m.configured_test.assert_not_called()
+        self.m.asyncio.to_thread.assert_awaited_once()
         self.assertEqual(self.launch.call_args.args[5], URL)
         self.assertTrue(self.shared["bots"][1]["proxy"])
         self.assertNotIn(URL, str(self.progress.edit_text.await_args_list))
@@ -67,7 +85,6 @@ class ProxyStartTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(stage, header)
                 self.assertIn("example reason", header)
                 self.assertNotIn("alice", header)
-                self.m.configured_test.assert_not_called()
 
     async def test_levelup_does_not_retry_rejected_proxy_credentials(self):
         self.status.write_text(json.dumps(dict(state="transport_error", failure=dict(
@@ -80,7 +97,6 @@ class ProxyStartTests(unittest.IsolatedAsyncioTestCase):
                                      "Demo_Test", "example", URL, info)
             self.launch.assert_called_once()
             self.assertEqual(self.launch.call_args.args[5], URL)
-            self.m.configured_test.assert_not_called()
             self.assertTrue(info["fatal"])
             self.assertIn("отклонил", chat.send_message.await_args.args[0])
             self.assertNotIn("alice", chat.send_message.await_args.args[0])
@@ -97,8 +113,7 @@ class ProxyStartTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("alice", str(spawn.call_args.args))
 
     async def test_initial_story_timeout_has_full_diagnostics_and_no_story_restart(self):
-        reason = ("Нет UDP-ответа от игры. Повтор с указанием порта. UDP отправлено 5, получено 0, "
-                  "отброшено 0. HTTP — SOCKS5 CONNECT: истекло время ожидания ответа")
+        reason = "Сервер не подтвердил подключение через SOCKS5."
         details = dict(state="handshake_timeout", failure=dict(
             code="handshake_timeout", stage="open_connection_reply", reason=reason))
         self.status.write_text(json.dumps(details))

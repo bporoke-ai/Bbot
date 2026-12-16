@@ -4,7 +4,6 @@ from io import BytesIO
 import unittest
 from unittest.mock import MagicMock, patch
 
-from proxy_check import check_proxy
 from proxy_transport import ProxyError, SocksUDP, ipv4_header, parse_proxy, relay_endpoint, tunnel
 
 
@@ -52,7 +51,9 @@ class SocksTests(unittest.TestCase):
             tcp = control(response)
             with self.subTest(error=error), patch("socket.create_connection", return_value=tcp), \
                     patch("socket.socket") as datagram:
-                message = check_proxy(URL, RELAY, b"test", bool)[-1]
+                with self.assertRaises(ProxyError) as caught:
+                    SocksUDP(parse_proxy(URL), RELAY).connect()
+                message = str(caught.exception)
                 self.assertIn(error, message)
                 self.assertNotIn("alice", message)
                 self.assertNotIn("p@ss#", message)
@@ -134,33 +135,16 @@ class SocksTests(unittest.TestCase):
         second.__exit__.assert_called_once()
         udp.__exit__.assert_called_once()
 
-    def test_manual_check_stops_after_second_associate_timeout(self):
+    def test_transport_stops_after_second_associate_timeout(self):
         sockets = [control(b""), control(b"")]
         for tcp in sockets:
             tcp.recv.side_effect = [b"\x05\x00", TimeoutError()]
         with patch("socket.create_connection", side_effect=sockets) as dial, patch("socket.socket") as make_udp:
             make_udp.return_value.__enter__.return_value.getsockname.return_value = ("0.0.0.0", 12345)
-            lines = check_proxy(URL, TARGET, b"test", bool)
+            with self.assertRaises(ProxyError) as caught:
+                SocksUDP(parse_proxy(URL), TARGET).connect()
         self.assertEqual(dial.call_count, 2)
-        self.assertIn("UDP ASSOCIATE: истекло время", lines[-1])
-        self.assertNotIn("alice", str(lines))
+        self.assertIn("UDP ASSOCIATE: истекло время", str(caught.exception))
+        self.assertNotIn("alice", str(caught.exception))
         for tcp in sockets:
             tcp.__exit__.assert_called_once()
-
-    def test_manual_udp_test_retries_only_on_silence(self):
-        for dropped, attempts in [(0, 2), (1, 1)]:
-            with self.subTest(dropped=dropped), patch("proxy_check.SocksUDP") as make, \
-                    patch("proxy_check._probe", side_effect=[None, 50.0]):
-                probe = make.return_value
-                probe.received = 0
-                probe.dropped = dropped
-                probe.announce_port = False
-                probe.silent = not dropped
-                lines = check_proxy(URL, TARGET, b"test", bool, retry_silent=True)
-                self.assertEqual(make.call_count, attempts)
-                self.assertEqual(probe.close.call_count, attempts)
-                if dropped:
-                    self.assertIn("отброшено 1", lines[-1])
-                else:
-                    self.assertTrue(make.call_args.kwargs["announce_port"])
-                    self.assertIn("50 мс", lines[-1])

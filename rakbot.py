@@ -948,9 +948,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         elif str(reason).lower().startswith("no "):
             code = "handshake_timeout"
             if game_proxy is not None and stage == "open_connection_reply":
-                reason = game_proxy.timeout_reason()
+                reason = "Сервер не подтвердил подключение через SOCKS5."
             elif direct_ping is not None and stage == "open_connection_reply":
-                reason = f"Нет подтверждения игры по UDP напрямую. HTTP — {direct_ping.status}"
+                reason = f"Сервер не подтвердил прямое подключение. HTTP — {direct_ping.status}"
         else:
             code = "connection_failed"
         record_failure(code, stage, reason)
@@ -1576,7 +1576,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 and network_failure == "handshake_timeout" and last_failure["stage"] == "open_connection_reply"
                 and not game_proxy.transport.announce_port and game_proxy.transport.silent
                 and not bot.session.is_reconnecting()):
-            note("SOCKS5: нет UDP-ответа, повтор с указанием исходного порта")
+            note("Повтор подключения к игре через SOCKS5")
             network_failure = last_failure = None
             game_proxy.announce_port = True
             game_proxy.create_transport(account["ip"], account["port"]).connect()
