@@ -1,0 +1,90 @@
+"""Worker-only adapter for the pinned PyRakBR session and network."""
+from core.http_ping import HttpPrePing
+from samp.proxy import ProxyManager
+
+from proxy_transport import ProxyAuthError, ProxyError, SocksUDP, format_proxy_status, parse_proxy, tunnel
+
+
+class ProxyPrePing(HttpPrePing):
+    """Do HTTP once, before opening UDP, never in the UDP receive thread."""
+
+    ok = False
+
+    def prepare(self):
+        self.reset_session()
+        self.ok = super().ping(reason="before UDP ASSOCIATE")
+
+    def ping(self, reason=""):
+        # PyRakBR calls this on every attempt and synchronously on a server cookie.
+        return self.ok
+
+    def _request_direct(self, host, request):
+        raise ProxyError("HTTP", "прямое подключение запрещено")
+
+
+class GameProxy(ProxyManager):
+    def __init__(self, bot, url):
+        super().__init__(bot.session)
+        try:
+            self.config = parse_proxy(url)
+        except ValueError as exc:
+            raise ProxyError("SOCKS5", "неверный адрес или данные авторизации") from exc
+        self.detected_type = self.last_detected_type = "socks5"
+        self.transport = None
+        self.http_error = None
+        self.http_code = None
+        self.session._proxy_required = True
+        self.session.proxy = self
+        bot.network.set_proxy_manager(self)
+        previous = self.session.http_pre_ping
+        self.session.http_pre_ping = ProxyPrePing(
+            self.session, enabled=previous.enabled, port=previous.port, timeout=previous.timeout,
+            host_suffix=previous.host_suffix, server_names=previous.server_names,
+        )
+
+    def create_transport(self, target_host, target_port):
+        target = (target_host, target_port)
+        if self.transport is not None and self.transport.udp is not None:
+            if target == self.transport.target:
+                return self.transport
+            self.transport.close()
+        # Some proxies limit simultaneous TCP connections. Finish CONNECT before
+        # keeping the control channel for UDP ASSOCIATE open for the whole session.
+        self.http_error = self.http_code = None
+        self.session.http_pre_ping.prepare()
+        # The engine treats HTTP as optional. A rejected SOCKS login, however,
+        # applies to the control connection as well. Do not send the password twice.
+        if isinstance(self.http_error, ProxyAuthError):
+            raise self.http_error
+        self.transport = SocksUDP(self.config, target)
+        return self.transport
+
+    def tcp_request(self, target_host, target_port, payload, timeout=5, recv_size=4096):
+        try:
+            with tunnel(self.config, timeout, target=(target_host, target_port)) as (tcp, _):
+                tcp.sendall(payload)
+                response = tcp.recv(recv_size)
+                parts = response.split(None, 2)
+                if response.startswith(b"HTTP/") and len(parts) > 1 and len(parts[1]) == 3 and parts[1].isdigit():
+                    self.http_code = int(parts[1])
+                return response
+        except ProxyError as exc:
+            self.http_error = exc
+            raise
+
+    def snapshot(self):
+        udp = self.transport
+        if udp is None:
+            return {}
+        http = self.http_code or ("получен ответ" if self.session.http_pre_ping.ok else str(self.http_error or "нет ответа"))
+        return {"http": http, "sent": udp.sent, "received": udp.received, "dropped": udp.dropped}
+
+    def timeout_reason(self):
+        stats = self.snapshot()
+        if not stats:
+            return "Нет ответа от сервера через SOCKS5"
+        return "Сервер не подтвердил подключение через SOCKS5. " + format_proxy_status(stats)
+
+    def close(self):
+        if self.transport is not None:
+            self.transport.close()

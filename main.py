@@ -10,7 +10,6 @@ import re
 import secrets
 from ipaddress import IPv4Address, AddressValueError
 from subprocess import TimeoutExpired
-from urllib.parse import urlsplit
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.error import BadRequest, TelegramError
@@ -21,6 +20,7 @@ import cbt_group
 import registry
 from resources import MIB, memory_budget, launch_headroom
 from proxy_check import local_test, configured_test
+from proxy_transport import format_proxy_status, parse_proxy
 from game_interaction import format_interaction_reply
 from rpc_analysis import format_analysis
 from story_log import story_infos, format_story_log
@@ -369,10 +369,8 @@ async def toggle_messages(update, context, number):
 def normalize_proxy(value):
     if not value.lower().startswith("socks5://"):
         value = "socks5://" + value
-    parsed = urlsplit(value)
-    ip = IPv4Address(parsed.hostname or "")
-    if (not ip.is_global or ip.is_multicast or not parsed.port
-            or parsed.path or parsed.query or parsed.fragment):
+    ip = IPv4Address(parse_proxy(value).host)
+    if not ip.is_global or ip.is_multicast or ip.is_reserved:
         raise ValueError("Invalid public SOCKS5 address")
     return value
 
@@ -795,20 +793,14 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
             if snapshot is not None and snapshot[-1] == 0:
                 await publish("Очередь остановлена: недостаточно свободной RAM с учётом резерва", final=True)
                 return
-            if proxy:
-                await publish(f"Проверка SOCKS5 перед ботом #{number}")
-                results = await asyncio.to_thread(configured_test, proxy)
-                if shared["stop_launch"]:
-                    break
-                if len(results) != 4 or not all(line.startswith("✅") for line in results):
-                    await publish("Очередь остановлена: прокси не прошёл UDP-проверку", final=True)
-                    return
-            await publish(f"Подключение бота #{number} из {len(accounts)}")
+            connecting = f"Подключение бота #{number} из {len(accounts)}" + (" через SOCKS5" if proxy else "")
+            await publish(connecting)
             if shared["stop_launch"]:
                 break
             shared["batch_attempted"] = number
             reg = shared.get("reg")
             saved = False
+            entered = False
             if reg:
                 reg["current"] = nick
                 await publish(f"Регистрация #{number} из {len(accounts)}")
@@ -816,6 +808,12 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                 process, status = await asyncio.to_thread(rakbot.launch, ip, port, nick, mode, password, proxy, tutorial, bool(reg), False, cbt2)
             except Exception as exc:
                 logging.getLogger(__name__).error("RakBot launch failed: %s", type(exc).__name__)
+                if proxy:
+                    if reg:
+                        reg["failed"] += 1
+                    await publish(f"Очередь остановлена. Не удалось запустить процесс бота #{number} "
+                                  f"({type(exc).__name__})", final=True)
+                    return
                 if group:
                     shared["cbt_errors"][number] = "не удалось запустить процесс"
             else:
@@ -824,7 +822,6 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                          "cbt_group": group}
                 entries[number] = entry
                 deadline = asyncio.get_running_loop().time() + (cbt_group.LOGIN_TIMEOUT if group else 60)
-                entered = False
                 while not shared["stop_launch"] and process.poll() is None:
                     state = read_state(entry)
                     details = read_status(entry)
@@ -833,7 +830,7 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                             deadline = asyncio.get_running_loop().time() + 600
                         await publish(f"Бот #{number} ожидает очередь сервера")
                     else:
-                        await publish(f"Подключение бота #{number} из {len(accounts)}")
+                        await publish(connecting)
                     if shared["stop_launch"]:
                         break
                     entered = (cbt_group.login_confirmed(dict(details, state=state)) if group
@@ -861,6 +858,20 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                             if entry.get("launch_timeout") else "подключение завершилось до входа")
             if reg and not saved and not shared["stop_launch"]:
                 reg["failed"] += 1
+            if proxy and not shared["stop_launch"] and not entered:
+                # A failed worker can exit between polls. Read its final snapshot too.
+                details = read_status(entry)
+                failure = details.get("failure") or {}
+                reason = None
+                if failure.get("code") in ("transport_error", "handshake_timeout", "connection_failed", "error"):
+                    reason = f"{failure.get('stage')} — {failure.get('reason')}"
+                elif entry.get("launch_timeout"):
+                    reason = "Время ожидания входа истекло"
+                elif not details or details.get("state") == "connecting":
+                    reason = "Процесс завершился до получения ответа сервера"
+                if reason:
+                    await publish(f"Очередь остановлена. Бот #{number} · SOCKS5\n{reason}", final=True)
+                    return
             if not shared["stop_launch"] and number < len(accounts):
                 deadline = asyncio.get_running_loop().time() + 10
                 while not shared["stop_launch"]:
@@ -1164,18 +1175,18 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
                 info["event"] = "ждёт свободную RAM"
                 await levelup_pause(shared, info, 30)
                 snapshot = resource_snapshot(shared)
-            if proxy:
-                info["event"] = "проверка прокси"
-                results = await asyncio.to_thread(configured_test, proxy)
-                if len(results) != 4 or not all(line.startswith("✅") for line in results):
-                    await fatal_stop("прокси не прошёл UDP-проверку")
-                    return
-            info["event"] = "подключение"
+            if levelup_halted(shared, info):
+                break
+            connecting = "подключение через SOCKS5" if proxy else "подключение"
+            info["event"] = connecting
             try:
                 process, status = await asyncio.to_thread(
                     rakbot.launch, ip, port, nick, mode, password, proxy, bool(info.get("story")), not info.get("story"), True)
             except Exception as exc:
                 logging.getLogger(__name__).error("Level UP launch failed: %s", type(exc).__name__)
+                if proxy:
+                    await fatal_stop(f"Не удалось запустить процесс ({type(exc).__name__})")
+                    return
                 process = None
             password = None  # дальше пароль берётся из сохранённого профиля
             online_at = None
@@ -1203,7 +1214,7 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
                     elif state in LEVELUP_FAILED:
                         break
                     elif online_at is None:
-                        info["event"] = "подключение"
+                        info["event"] = connecting
                         if loop.time() >= deadline:
                             entry["launch_timeout"] = True
                             break
@@ -1212,15 +1223,21 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
                     if online_at is not None and state in LEVELUP_ONLINE:
                         info["online"] = True
                     await asyncio.sleep(2)
-                failure = read_status(entry).get("failure") or {}
                 await stop_process(entry)
+                details = read_status(entry)
+                failure = details.get("failure") or {}
+                if state == "connecting":
+                    state = details.get("state", state)
             info["online"] = False
             if levelup_halted(shared, info):
                 info["event"] = "остановлен"
                 return
-            reason = str(failure.get("reason") or state)[:100]
+            reason = str(failure.get("reason") or state)[:200]
+            if proxy and failure.get("code") == "transport_error":
+                await fatal_stop(f"{failure.get('stage', 'SOCKS5')} — {reason}")
+                return
             if info.get("story"):
-                await fatal_stop("Сюжет: соединение завершено; автоматическое продолжение с контрольной точки запрещено.")
+                await fatal_stop(f"Сюжет остановлен без переподключения. {reason}")
                 return
             fatal = None
             if state == "registration_required":
@@ -1235,7 +1252,10 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
             else:
                 failures += 1
                 if not ever_online and failures >= LEVELUP_FIRST_LOGIN_TRIES and fatal is None:
-                    fatal = f"не удалось войти {failures} раз подряд ({reason}); проверьте IP, порт, ник и пароль"
+                    hint = ("проверьте доступ к игровому порту через SOCKS5"
+                            if proxy and failure.get("code") == "handshake_timeout"
+                            else "проверьте IP, порт, ник и пароль")
+                    fatal = f"не удалось войти {failures} раз подряд ({reason}). {hint}"
             if fatal:
                 await fatal_stop(fatal)
                 return
@@ -1450,6 +1470,9 @@ def format_status(number, entry):
     if details.get("spawn_options") is not None:
         lines.append("Выбор спавна: " + json.dumps(details["spawn_options"], ensure_ascii=False)[:500])
     failure = details.get("failure")
+    proxy_status = details.get("proxy_status")
+    if entry.get("proxy") and proxy_status and (failure or {}).get("stage") != "open_connection_reply":
+        lines.append("SOCKS5 · " + format_proxy_status(proxy_status))
     if isinstance(failure, dict):
         lines.append(f"Ошибка: {failure.get('stage', '?')} — {failure.get('reason', '?')}"[:350])
     if entry.get("launch_timeout"):
@@ -2016,7 +2039,8 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             title = "🧪 Локальный тест SOCKS5" if local else "🔍 Проверка SOCKS5"
             result = await asyncio.to_thread(local_test) if local else await asyncio.to_thread(configured_test, proxy)
             note = ("Только localhost; внешний IP не меняется." if local else
-                    "Один DNS-запрос через UDP. Совместимость с игровым сервером не проверяется.")
+                    "Тест проверяет DNS через UDP (1.1.1.1:53). Прокси может блокировать DNS отдельно. "
+                    "Игровой порт проверяется при подключении бота.")
             await show_screen(update, title + "\n\n" + "\n".join(result) + "\n\n" + note,
                                            reply_markup=keyboard([[("↩ Настройки", "settings")]]))
         except OSError:
