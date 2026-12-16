@@ -84,12 +84,16 @@ class ShopTests(unittest.TestCase):
                     self.assertTrue(guard.allowed)
 
     def test_recorded_stop_door_and_counter(self):
-        drive = routes()["drive_shop.vehicle"]["points"]
+        leg = routes()["drive_shop.vehicle"]
+        self.assertEqual(leg["part"], 1)
+        self.assertEqual(leg["seconds"], [[48, 104]])
+        drive = leg["points"]
+        self.assertEqual(len(drive), 98)
         self.assertEqual(drive[0], [2750.61, -2419.57, 20.90])
-        self.assertEqual(drive[-1], [2307.49, -1916.67, 21.04])
+        self.assertEqual(drive[-1], [2306.03, -1918.74, 21.03])
         self.assertEqual(self.door, (2310.35, -1911.83, 22.01))
         self.assertEqual(routes()["medkit_buy.walk"]["points"][-1], [1547.72, 414.56, 1001.04])
-        for key in ("drive_shop.vehicle", "drive_shop.walk", "medkit_buy.walk"):
+        for key in ("drive_shop.walk", "medkit_buy.walk"):
             self.assertEqual(routes()[key]["part"], "PCAPdroid")
         self.assertEqual(ShopVisit("drive_shop", position=drive[-1], goal=(2307.18, -1918.46, 21)).door,
                          self.door)
