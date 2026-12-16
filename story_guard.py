@@ -66,11 +66,15 @@ class StoryGuard:
     def allowed(self):
         return self.index >= 0 and not self.blocked and self.unmapped is None
 
+    @property
+    def stage_id(self):
+        return (self.optional_stage or MILESTONES[self.index]["id"]) if self.index >= 0 else None
+
     def snapshot(self):
         return {
             "stage": self.index + 1,
             "total": len(MILESTONES),
-            "stage_id": (self.optional_stage or MILESTONES[self.index]["id"]) if self.index >= 0 else None,
+            "stage_id": self.stage_id,
             "next_task": MILESTONES[self.index + 1]["task"] if self.index + 1 < len(MILESTONES) else None,
             "blocked": self.blocked,
             "unmapped": self.unmapped,

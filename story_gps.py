@@ -56,12 +56,17 @@ class GPSFeed:
 
     def snapshot(self):
         # A map icon alone is only a candidate, not confirmed road geometry.
-        icons = tuple(set(self.icons.values()))
         goal = self.checkpoint
-        if goal is None and len(icons) == 1:
-            goal = icons[0]
+        ambiguous = False
+        if goal is None:
+            icons = iter(self.icons.values())
+            goal = next(icons, None)
+            if any(icon != goal for icon in icons):
+                goal = None
+                ambiguous = True
         return {"stage":self.stage, "goal":goal, "race":self.race, "race_radius":self.race_radius,
-                "ambiguous": self.checkpoint is None and len(icons)>1}
+                "ambiguous": ambiguous}
+
 
 class LiveGPSDriver:
     def __init__(self):

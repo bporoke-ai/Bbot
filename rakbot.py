@@ -10,11 +10,10 @@ import subprocess
 import sys
 import time
 from collections import deque
+from itertools import islice
+from heapq import nsmallest
 from threading import Lock
-from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
-from urllib.request import urlopen
-from zipfile import ZipFile
+from pathlib import Path
 from game_interaction import CONTEXT_INTERACTION, InteractionReply, nearby_interaction_points
 from rpc_analysis import Analysis
 from transport_diagnostics import TutorialTransportDiagnostics
@@ -42,6 +41,11 @@ ENGINE = DATA / ("PyRakBR-" + REVISION)
 def prepare_engine():
     if (ENGINE / "bot.py").is_file():
         return ENGINE
+    from pathlib import PurePosixPath
+    from tempfile import TemporaryDirectory
+    from urllib.request import urlopen
+    from zipfile import ZipFile
+
     DATA.mkdir(mode=0o700, exist_ok=True)
     with TemporaryDirectory(dir=DATA) as directory:
         temp = Path(directory)
@@ -239,6 +243,40 @@ def configure_guide_delivery():
     PACKET_DELIVERY[GUIDE_CLOSE_PACKET] = (PacketReliability.RELIABLE, priority, channel)
 
 
+def nearby_label_preview(labels, position, clean, scanning_slava, scanning_shop):
+    def candidates():
+        for label_id, label in labels.items():
+            if label.get("attached_player_id") != 65535 or label.get("attached_vehicle_id") != 65535:
+                continue
+            point = (label["x"], label["y"], label["z"])
+            distance = math.dist(position, point)
+            if distance <= 100:
+                yield {"id": label_id, "text": clean(label.get("text"))[:120],
+                       "position": [round(v, 2) for v in point], "distance": round(distance, 1)}
+
+    return nsmallest(10, candidates(),
+                     key=lambda item: (scanning_slava and not is_slava_label(item["text"]),
+                                       scanning_shop and "/buy" not in item["text"].lower(),
+                                       item["distance"]))
+
+
+def nearby_pickup_preview(pickups, position):
+    within_range = 0
+
+    def candidates():
+        nonlocal within_range
+        for pickup_id, pickup in pickups.items():
+            point = (pickup["x"], pickup["y"], pickup["z"])
+            distance = math.dist(position, point)
+            if distance <= 25:
+                within_range += 1
+                yield {"id": pickup_id, "model": pickup["model_id"], "type": pickup["spawn_type"],
+                       "position": [round(v, 2) for v in point], "distance": round(distance, 2)}
+
+    preview = nsmallest(15, candidates(), key=lambda item: item["distance"])
+    return preview, within_range
+
+
 def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False):
     tutorial = (mode == "auto" or levelup) and tutorial
     story_mode = bool(levelup and tutorial)
@@ -346,7 +384,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     checkpoint = None
     race_checkpoint = None
     map_icons = {}
-    story_gps_feed = GPSFeed()
+    story_gps_feed = GPSFeed() if story_mode else None
     nearby_labels = []
     nearby_pickups = []
     pickup_scan = None
@@ -413,7 +451,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             return [clean(value)] if value.strip() else []
         if isinstance(value, dict):
             result = []
-            for key, item in list(value.items())[:30]:
+            for key, item in islice(value.items(), 30):
                 if str(key).lower() not in {"password", "pass", "token", "email", "secret", "auth"}:
                     result.extend(strings(item, depth + 1))
             return result[:20]
@@ -710,10 +748,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 tutorial_npc_answered = None
             if story_mode:
                 story_guard.observe(task)
-                stage = story_guard.snapshot()["stage_id"] if story_guard.allowed else None
+                stage = story_guard.stage_id if story_guard.allowed else None
                 menus.enter(stage)
                 story_gps_feed.enter(stage)
-                mine_adapter.enter(story_started and story_guard.allowed and story_guard.snapshot()["stage_id"] == "uniform")
+                mine_adapter.enter(story_started and story_guard.allowed and story_guard.stage_id == "uniform")
                 if story_guard.blocked:
                     tutorial_trace.append(story_guard.blocked)
                     tutorial_walk_state = "story_order_blocked"
@@ -741,7 +779,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                     {"password", "pass", "token", "email", "secret", "auth", "authorization", "pwd", "p"}
                     else safe_interface_value(item, depth + 1)
                 )
-                for key, item in list(value.items())[:100]
+                for key, item in islice(value.items(), 100)
             }
         if isinstance(value, list):
             return [safe_interface_value(item, depth + 1) for item in value[:100]]
@@ -1243,7 +1281,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 nearby = api.getplayers()
                 with lock:
                     players_view = clean(f"Известно игроков: {len(names)}. В зоне стрима: {len(nearby)}.\n"
-                                         + "\n".join(f"{pid}: {player.name}" for pid, player in list(nearby.items())[:30]))
+                                         + "\n".join(f"{pid}: {player.name}" for pid, player in islice(nearby.items(), 30)))
                 result = "Список игроков обновлён"
             elif action == "inventory":
                 if not api.open_inventory():
@@ -1461,7 +1499,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                        "spawn_queued": spawn_queued, "position": server_position,
                        "events": list(events),
                        "character": character, "frozen": frozen, "checkpoint": checkpoint,
-                       "race_checkpoint": race_checkpoint, "map_icons": dict(list(map_icons.items())[:30]),
+                       "race_checkpoint": race_checkpoint, "map_icons": dict(islice(map_icons.items(), 30)),
                        "nearby_labels": nearby_labels, "nearby_pickups": nearby_pickups,
                        "pickup_scan": pickup_scan,
                        "inventory": inventory, "players_view": players_view, "control_result": control_result,
@@ -1469,10 +1507,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                        "interaction_events": list(interaction_events),
                        "unknown_rpcs": list(unknown_rpcs.values()),
                        "screen_text": [f"{key}: {value}" for key, value in screen.items() if value]
-                           + [f"TextDraw {key}: {value[0]}" for key, value in list(textdraws.items())[:100] if value[0]]
+                           + [f"TextDraw {key}: {value[0]}" for key, value in islice(textdraws.items(), 100) if value[0]]
                            + list(recent_text) + list(unknown_ui),
                        "screen_buttons": [f"{key}: {label}" for key, labels in buttons.items() for label in labels]
-                           + [f"TextDraw {key}: {value[0] or '(без названия)'}" for key, value in list(textdraws.items())[:100] if value[1]]
+                           + [f"TextDraw {key}: {value[0] or '(без названия)'}" for key, value in islice(textdraws.items(), 100) if value[1]]
                            + [f"Спавн: {item}" for item in (spawn_options or [])[:50] if type(item) is int]}
         payload = json.dumps(details, ensure_ascii=False, separators=(",", ":"))
         if payload == last_report:
@@ -1712,7 +1750,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         signature = (npc[0], npc[1]) if npc else None
                         key = npc_answer(task, npc[0], npc[2]) if tutorial and npc else None
                         if key is None and story_mode and npc:
-                            key = foreman_answer(story_guard.snapshot()["stage_id"], npc)
+                            key = foreman_answer(story_guard.stage_id, npc)
                         respond = (key is not None and key in npc_keys and signature != tutorial_npc_answered
                                    and tutorial_walk_state != "manual_stage")
                         if respond:
@@ -1726,7 +1764,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                 and not (story_mode and menus.stage == "parking")
                                 and not (story_mode and menus.stage in BUY_TASKS
                                          and any("/buy" in l.get("text", "").lower() for l in nearby_labels))
-                                and not (story_mode and story_guard.snapshot()["stage_id"] == "uniform"
+                                and not (story_mode and story_guard.stage_id == "uniform"
                                          and "dialog" in story_actions.sent_by_stage.get("uniform", set()))):
                             position = bot.api.getbotposition()
                             sync = bot.api.getbotsyncstate()
@@ -1835,7 +1873,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         story_actions.status = "Киоск · ошибка " + type(exc).__name__
                 if story_mode and not story_disconnected:
                     with lock:
-                        gps_stage = story_guard.snapshot()["stage_id"] if story_guard.allowed and story_started and world_seen else None
+                        gps_stage = story_guard.stage_id if story_guard.allowed and story_started and world_seen else None
                         gps_blocked = frozen is not False or bool(npc_keys or tutorial_npc)
                     try:
                         if gps_stage is not None:
@@ -1852,7 +1890,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         and not manual and not manual_control_pending() and tutorial_walk_state != "manual_stage"
                         and menus.stage != "kiosk"):
                     with lock:
-                        action_stage = story_guard.snapshot()["stage_id"]
+                        action_stage = story_guard.stage_id
                         action_labels = list(nearby_labels)
                         action_checkpoint = checkpoint
                         action_icons = dict(map_icons) if menus.stage in ENTER_CAR | {"parking"} else {}
@@ -2065,20 +2103,9 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                     frequent = scanning_shop or kiosk_run is not None or (scanning_slava and not tutorial_interaction_attempted)
                     next_label_scan = time.monotonic() + (1.0 if frequent else 5.0)
                     position = character["position"]
-                    labels = []
                     try:
-                        for label_id, label in api.getall3dtextlabels().items():
-                            if label.get("attached_player_id") != 65535 or label.get("attached_vehicle_id") != 65535:
-                                continue
-                            point = (label["x"], label["y"], label["z"])
-                            distance = math.dist(position, point)
-                            if distance <= 100:
-                                labels.append({"id": label_id, "text": clean(label.get("text"))[:120],
-                                               "position": [round(v, 2) for v in point], "distance": round(distance, 1)})
-                        labels.sort(key=lambda item: (scanning_slava and not is_slava_label(item["text"]),
-                                                      scanning_shop and "/buy" not in item["text"].lower(),
-                                                      item["distance"]))
-                        labels = labels[:10]
+                        labels = nearby_label_preview(api.getall3dtextlabels(), position, clean,
+                                                      scanning_slava, scanning_shop)
                         with lock:
                             old = {item["id"] for item in nearby_labels}
                             for item in labels:
@@ -2091,19 +2118,11 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                 nearby_labels = []
                 if tutorial and scan_due:
                     try:
-                        pickups = []
                         all_pickups = api.getallpickups()
-                        for pickup_id, pickup in all_pickups.items():
-                            point = (pickup["x"], pickup["y"], pickup["z"])
-                            distance = math.dist(position, point)
-                            if distance <= 25:
-                                pickups.append({"id": pickup_id, "model": pickup["model_id"],
-                                                "type": pickup["spawn_type"],
-                                                "position": [round(v, 2) for v in point],
-                                                "distance": round(distance, 2)})
+                        pickups, within_range = nearby_pickup_preview(all_pickups, position)
                         with lock:
-                            pickup_scan = {"state": "ok", "total": len(all_pickups), "within_25m": len(pickups)}
-                            nearby_pickups = sorted(pickups, key=lambda item: item["distance"])[:15]
+                            pickup_scan = {"state": "ok", "total": len(all_pickups), "within_25m": within_range}
+                            nearby_pickups = pickups
                     except (ValueError, TypeError, KeyError, RuntimeError) as exc:
                         with lock:
                             nearby_pickups = []
@@ -2115,7 +2134,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                 report("disconnected")
                 return 1
             mine_poll = (story_mode and not story_disconnected and story_guard.allowed
-                         and story_guard.snapshot()["stage_id"] == "uniform"
+                         and story_guard.stage_id == "uniform"
                          and "dialog" in story_actions.sent_by_stage.get("uniform", set())
                          and (menus.menu is not None or mine_adapter.matches(bot.api)
                               or callable(getattr(bot.api, "get_story_mine_state", None))))

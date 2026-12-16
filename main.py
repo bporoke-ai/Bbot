@@ -9,6 +9,7 @@ import os
 import re
 import secrets
 from ipaddress import IPv4Address, AddressValueError
+from itertools import islice
 from subprocess import TimeoutExpired
 from urllib.parse import urlsplit
 
@@ -100,20 +101,28 @@ def batch_summary(data):
     entries = data.get("bots", {})
     total = data.get("batch_total", len(entries))
     attempted = data.get("batch_attempted", len(entries))
-    active = [entry for entry in entries.values() if entry["process"].poll() is None]
-    snapshots = [read_state_info(entry) for entry in active]
-    states = [item.get("state", "connecting") for item in snapshots]
-    connected = sum(state in ("idle", "registering", "logging_in", "authenticated", "submitted") for state in states)
-    in_world = sum(world_evidence(item) for item in snapshots)
+    active = connected = in_world = authenticated = submitted_waiting = connecting = 0
+    for entry in entries.values():
+        if entry["process"].poll() is not None:
+            continue
+        active += 1
+        snapshot = read_state_info(entry)
+        state = snapshot.get("state", "connecting")
+        world_seen = world_evidence(snapshot)
+        connected += state in ("idle", "registering", "logging_in", "authenticated", "submitted")
+        in_world += world_seen
+        authenticated += state == "authenticated"
+        submitted_waiting += state == "submitted" and not world_seen
+        connecting += state == "connecting"
     return (
-        f"Запущено процессов: {len(active)}/{total}\n"
+        f"Запущено процессов: {active}/{total}\n"
         f"Соединение установлено: {connected}\n"
         f"🟢 В игре (получены игровые данные): {in_world}\n"
-        f"Вход подтверждён протоколом: {states.count('authenticated')}\n"
-        f"Регистрация отправлена, ждём игровые данные: {sum(item.get('state') == 'submitted' and not world_evidence(item) for item in snapshots)}\n"
-        f"Ожидают соединения: {states.count('connecting')}\n"
+        f"Вход подтверждён протоколом: {authenticated}\n"
+        f"Регистрация отправлена, ждём игровые данные: {submitted_waiting}\n"
+        f"Ожидают соединения: {connecting}\n"
         f"В очереди: {max(0, total - attempted)}\n"
-        f"Не работают: {max(0, attempted - len(active))}"
+        f"Не работают: {max(0, attempted - active)}"
     )
 
 
@@ -150,10 +159,11 @@ async def show_screen(update, text, **kwargs):
 
 async def show_long_screen(update, title, body, markup):
     # Keep the current menu editable; preserve long diagnostics in separate pages.
-    chunks = [body[i:i + 3000] for i in range(0, len(body), 3000)] or [""]
-    await show_screen(update, title + "\n\n" + chunks[0], reply_markup=markup)
-    for index, chunk in enumerate(chunks[1:], 2):
-        await update.effective_message.reply_text(f"{title} ({index}/{len(chunks)})\n\n" + chunk)
+    size = 3000
+    total = max(1, (len(body) + size - 1) // size)
+    await show_screen(update, title + "\n\n" + body[:size], reply_markup=markup)
+    for index, start in enumerate(range(size, len(body), size), 2):
+        await update.effective_message.reply_text(f"{title} ({index}/{total})\n\n" + body[start:start + size])
 
 
 def load_settings():
@@ -1274,11 +1284,10 @@ async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE, pag
     if not entries and not shared.get("batch_total"):
         await show_screen(update, "RakBot не запущен. /start — подключение.", reply_markup=menu())
         return
-    items = list(entries.items())
-    last_page = max(0, (len(items) - 1) // 20)
+    last_page = max(0, (len(entries) - 1) // 20)
     page = min(max(0, page), last_page)
     rows = []
-    for number, entry in items[page * 20:(page + 1) * 20]:
+    for number, entry in islice(entries.items(), page * 20, (page + 1) * 20):
         snapshot = read_state_info(entry)
         icon = "🔴" if entry["process"].poll() is not None else "🟢" if world_evidence(snapshot) or snapshot.get("state") == "authenticated" else "🟡"
         rows.append([(f"{icon} #{number} — {entry['nick']}", f"b:{shared['batch']}:{number}:status")])
@@ -1477,7 +1486,8 @@ def format_status(number, entry):
 
 def read_state_info(entry):
     path = entry["status"].with_name("state.json")
-    if not path.is_file():
+    using_legacy_status = not path.is_file()
+    if using_legacy_status:
         path = entry["status"]
     try:
         info = path.stat()
@@ -1498,6 +1508,10 @@ def read_state_info(entry):
         state["in_world"] = world_evidence(details)
         # Legacy worker snapshots can change without rewriting state.json.
         return state
+    if using_legacy_status:
+        # The batch panel needs only the state and evidence of entering the world.
+        # The detailed views read status.json separately.
+        state = {"state": state.get("state", "connecting"), "in_world": world_evidence(state)}
     entry["state_cache"] = (stamp, state)
     return state
 
