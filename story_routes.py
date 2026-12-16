@@ -7,6 +7,9 @@ from pathlib import Path
 
 from story_gps import point
 
+# The last two samples on either side of the 24/7 curb are only 0.23 m apart.
+DOOR_TOLERANCE = 0.10
+
 
 @lru_cache(maxsize=1)
 def routes():
@@ -34,6 +37,18 @@ class RecordedRoute:
         self.status = "Маршрут · " + reason
         self.stop(api)
         return True
+
+    def repeat_door_approach(self, position):
+        """Walk back beyond the curb, then follow the same samples to the door."""
+        if self.key != "drive_shop.walk" or self.finish != "door" or self.failed or self.move_id is not None:
+            return False
+        points = routes()[self.key]["points"]
+        for index in range(len(points) - 2, -1, -1):
+            if 2.5 <= math.dist(position, points[index]) <= 5:
+                self.index = index
+                self.finish = None
+                return True
+        return False
 
     def tick(self, api, stage, ready, car, *, hired=False, door_target=None):
         """Return True while the recording owns movement or its arrival action.
@@ -63,6 +78,7 @@ class RecordedRoute:
 
         vehicle = mode == "vehicle"
         if vehicle:
+            door_target = None
             seat = api.getbotvehicle()
             if (not car or not isinstance(seat, dict) or seat.get("seat_id") != 0
                     or seat.get("vehicle_id") != car[0]):
@@ -74,7 +90,7 @@ class RecordedRoute:
         points = leg["points"]
         if door_target is not None:
             points = points[:-1] + [door_target]
-            if self.finish and pos and math.dist(pos, door_target) > 0.25:
+            if self.finish and pos and math.dist(pos, door_target) > DOOR_TOLERANCE:
                 self.index = len(points) - 1
                 self.finish = None
         if not pos:
@@ -112,11 +128,13 @@ class RecordedRoute:
             self.status = "Маршрут · жду завершения текущего движения"
             return True
 
+        approach = door_target is not None
+        tolerance = DOOR_TOLERANCE if approach else 1.1 if vehicle else 0.45
         while self.index < len(points):
             target = points[self.index]
             distance = math.dist(pos, target)
             last_step = door_target is not None and self.index == len(points) - 1
-            if distance > (0.25 if last_step else 1.1 if vehicle else 0.45):
+            if distance > tolerance:
                 break
             self.index += 1
         if self.index == len(points):
@@ -128,13 +146,20 @@ class RecordedRoute:
             return self.fail(api, "отклонение от пути, движение остановлено")
 
         self.requested = target
-        self.tolerance = 0.25 if last_step else 1.1 if vehicle else 0.45
+        self.tolerance = tolerance
         self.best, self.progress = distance, self.clock()
+        options = {}
+        if approach and key == "drive_shop.walk":
+            # 200 ms per movement step. Slow down on the curb and at the door.
+            options["movement_direction_control"] = (True, True, 0)
+            delay = 0.32 if self.index >= len(points) - 2 else 0.6
+        else:
+            delay = 1.1 if vehicle else 0.2
         self.move_id = api.MoveToCoord(*target, mode=mode, randomization=0,
-                                       coord_delay=1.1 if vehicle else 0.2,
+                                       coord_delay=delay,
                                        accel_time=0.25, brake_time=0.12,
-                                       completion_distance=0.10 if last_step else 0.4 if vehicle else 0.18,
-                                       stop_on_dialog=True)
+                                       completion_distance=0.05 if approach else 0.4 if vehicle else 0.18,
+                                       stop_on_dialog=True, **options)
         if type(self.move_id) is not int:
             self.move_id = None
             return self.fail(api, "движок отклонил движение")

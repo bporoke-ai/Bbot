@@ -198,7 +198,7 @@ class StorySequence(unittest.TestCase):
         self.replay_opening(missing_close=False, road_markers=False)
 
     def test_worker_walks_to_marker_and_waits_for_automatic_shop_entry(self):
-        for order in ("task_first", "position_first"):
+        for order in ("task_first", "position_first", "missed", "saved"):
             with self.subTest(order=order):
                 self.replay_opening(missing_close=False, road_markers=False, visit=order)
 
@@ -221,6 +221,8 @@ class StorySequence(unittest.TestCase):
         events, callbacks, presses = [], {}, []
         video = visit == "video"
         door = (2310.35, -1911.83, 22.01) if visit == "position_first" else (2310.50, -1911.68, 22.01)
+        parking = (2307.18, -1918.46, 21.0)
+        parked_at = door_shown = door_removed = None
         phone = dict(o=1, h="Дядя Слава", b="Ответить", t=2,
                      s="Нажмите 'Ответить' для ответа на звонок дяди Славы.")
         driver_times = []
@@ -255,6 +257,7 @@ class StorySequence(unittest.TestCase):
             return True
         interactions_at_exit = []
         def move(*pos, **kwargs):
+            nonlocal door_removed
             api.getbotposition.return_value = pos
             if kwargs["mode"] == "vehicle":
                 api.sendchat.assert_called_once_with("/e")
@@ -263,8 +266,13 @@ class StorySequence(unittest.TestCase):
                     if video:
                         callbacks["on_ui"](api, 39, {"c": 1})
                         callbacks["on_ui"](api, 65, phone)
+                        callbacks["on_map_icon"](api, 0, parking, 85, 0)
                 if not visit:
                     raise End()
+            elif video and events[-1] == "exit" and pos == (2308.83, -1911.50, 22.01):
+                door_removed = now[0]
+                callbacks["on_notification"](api, "Прогресс сохранен", None, False)
+                callbacks["on_map_icon_off"](api, 0)
             return 1
         def interact(key):
             if events[-1] == "kiosk":
@@ -303,7 +311,7 @@ class StorySequence(unittest.TestCase):
                 events.append("exit")
                 api.getbotsyncstate.return_value = "onfoot"
                 interactions_at_exit.append(api.pickup_interact.call_count)
-                if visit != "position_first":
+                if not video and visit != "position_first":
                     callbacks["on_map_icon"](api, 0, door, 85, 0)
                 # An unrelated pickup next to the marker must not change the walk.
                 api.getallpickups.return_value = {
@@ -343,13 +351,25 @@ class StorySequence(unittest.TestCase):
             callbacks["on_ui"](api, 33, dict(o=1, i=0, it=items))
             return True
         def video_step():
+            nonlocal parked_at, door_shown
             if events[-1] == "enter_first" and api.sendchat.called:
                 driver_times.append(now[0])
                 quest(5)
+            elif events[-1] == "driving" and api.getbotposition() == (2306.03, -1918.74, 21.03):
+                if parked_at is None:
+                    parked_at = now[0]
+                if door_shown is None and now[0] - parked_at >= 1.5:
+                    callbacks["on_map_icon_off"](api, 0)
+                    callbacks["on_map_icon"](api, 0, door, 85, 0)
+                    door_shown = now[0]
             elif events[-1] == "exit" and api.getbotposition() == door:
+                self.assertIsNotNone(door_removed)
+                if now[0] - door_removed < 2.003:
+                    return
+                api.getbotposition.return_value = (1545.65, 416.499, 1001.039)
+                callbacks["on_position"](api, *api.getbotposition())
+                api.getbotinterior.return_value = 1
                 quest(6)
-                api.getbotposition.return_value = (1545.65, 416.49, 1001.03)
-                api.getbotinterior.return_value = 3
                 api.getallpickups.return_value = {
                     93: dict(x=1544.05, y=416.30, z=1001.04, model_id=19132, spawn_type=23),
                     94: dict(x=1547.13, y=414.24, z=1001.04, model_id=1314, spawn_type=23)}
@@ -406,11 +426,17 @@ class StorySequence(unittest.TestCase):
                 scans_at_door = api.getallpickups.call_count
                 if visit == "task_first":
                     quest(6)
+                elif visit == "saved":
+                    callbacks["on_notification"](api, "Прогресс сохранён", None, False)
             if arrived_at is not None and "inside" not in events and now[0] - arrived_at >= 12:
                 api.sendchat.assert_called_once_with("/e")
                 self.assertEqual(api.getbotposition(), door)
                 self.assertEqual(api.getallpickups.call_count, scans_at_door)
                 self.assertEqual(api.pickup_interact.call_count, interactions_at_exit[0])
+                visits = [move for move in api.MoveToCoord.call_args_list if move.args == door]
+                self.assertEqual(len(visits), 2 if visit == "missed" else 1)
+                if visit in ("missed", "saved"):
+                    quest(6)
                 api.getbotposition.return_value = (1545.65, 416.5, 1001.04)
                 api.getbotinterior.return_value = 3
                 api.getall3dtextlabels.return_value = {17: dict(text="Список товаров Введите /buy",
@@ -455,6 +481,8 @@ class StorySequence(unittest.TestCase):
             expected = ["approach","kiosk","order" if client_only else "menu","return_first","parking","enter_first",
                         "drive_shop","driving"]
             if video:
+                self.assertIsNotNone(door_shown, "Вышел из машины до смены метки парковки на дверь")
+                self.assertIsNotNone(door_removed)
                 expected.extend(["exit", "medkit_buy", "counter", "purchase", "medkit_use", "exit_shop",
                                  "outside", "second_call", "reboard"])
                 self.assertEqual(events, expected, str((details["story_action_status"], details["tutorial_trace"])))

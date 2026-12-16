@@ -2,10 +2,11 @@ import unittest
 from unittest.mock import Mock, patch
 
 from story_actions import StoryActions, dialog_choice, named_inventory_item
+from story_gps import GPSFeed
 from story_guard import MILESTONES, StoryGuard
 from story_log import format_story_log
-from story_routes import routes
-from story_shop import ShopVisit, counter_pickup
+from story_routes import RecordedRoute, routes
+from story_shop import ShopVisit, counter_pickup, shop_marker
 from story_transport import StoryTransport
 
 
@@ -245,7 +246,6 @@ class ShopTests(unittest.TestCase):
         self.assertEqual(far.door, self.door)
 
     def test_door_marker_arrives_during_final_step(self):
-        from story_routes import RecordedRoute, routes
         path = RecordedRoute()
         self.api.getbotsyncstate.return_value = "onfoot"
         self.api.MoveToCoord.return_value = 1
@@ -260,3 +260,123 @@ class ShopTests(unittest.TestCase):
         self.api.getbotposition.return_value = shifted
         path.tick(self.api, "drive_shop", True, None, door_target=shifted)
         self.assertEqual(path.finish, "door")
+
+    def test_late_door_pin_after_standing_retargets_even_within_old_tolerance(self):
+        path = RecordedRoute()
+        self.api.getbotsyncstate.return_value = "onfoot"
+        self.api.MoveToCoord.return_value = 42
+        marker = (2310.49927, -1911.67737, 22.00875)
+        path.tick(self.api, "drive_shop", True, None, door_target=self.visit.door)
+        self.assertEqual(path.finish, "door")
+        self.visit.stand(self.api)
+        self.visit.prepare(self.api, "drive_shop", self.door, goal=marker)
+        path.tick(self.api, "drive_shop", True, None, door_target=self.visit.door)
+        self.api.MoveToCoord.assert_called_once()
+        self.assertEqual(self.api.MoveToCoord.call_args.args, marker)
+        self.assertIsNone(self.visit.arrived)
+        self.assertIsNone(path.finish)
+        self.api.getbotposition.return_value = marker
+        self.visit.prepare(self.api, "drive_shop", marker, goal=None)
+        path.tick(self.api, "drive_shop", True, None, door_target=self.visit.door)
+        self.assertEqual(path.finish, "door")
+        self.assertEqual(self.visit.door, marker)
+        self.assertFalse(self.visit.inside)
+        self.api.SendPickup.assert_not_called()
+
+    def test_curb_before_marker_removal_is_not_skipped(self):
+        path = RecordedRoute()
+        self.api.getbotsyncstate.return_value = "onfoot"
+        self.api.MoveToCoord.return_value = 43
+        self.api.getbotposition.return_value = (2308.67, -1911.48, 21.85)
+        path.tick(self.api, "drive_shop", True, None, door_target=self.visit.door)
+        self.assertEqual(self.api.MoveToCoord.call_args.args, (2308.83, -1911.50, 22.01))
+        self.api.getbotposition.return_value = self.api.MoveToCoord.call_args.args
+        self.visit.prepare(self.api, "drive_shop", self.api.getbotposition(), goal=None)
+        path.tick(self.api, "drive_shop", True, None, door_target=self.visit.door)
+        self.assertEqual(self.api.MoveToCoord.call_args.args, self.door)
+
+    def test_pin_switch_overrides_old_checkpoint_and_delays_exit(self):
+        feed = GPSFeed()
+        feed.enter("drive_shop")
+        parking = (2307.18, -1918.46, 21.0)
+        feed.set_checkpoint(parking)
+        feed.set_icon(0, dict(position=parking, type=85, style=0))
+        actions = StoryActions()
+        actions.enter("drive_shop")
+        with patch("time.monotonic", return_value=0) as now:
+            self.transport.exit_at_shop(actions, self.api, shop_marker(feed))
+            now.return_value = 2
+            self.transport.exit_at_shop(actions, self.api, shop_marker(feed))
+            self.api.setbotvehicle.assert_not_called()
+            feed.set_icon(0, dict(position=self.door, type=85, style=0))
+            self.assertEqual(shop_marker(feed), self.door)
+            for t in (2, 2.6):
+                now.return_value = t
+                self.transport.exit_at_shop(actions, self.api, shop_marker(feed))
+            self.api.setbotvehicle.assert_not_called()
+            for t in (2.64, 4):
+                now.return_value = t
+                self.transport.exit_at_shop(actions, self.api, shop_marker(feed))
+            self.api.setbotvehicle.assert_called_once_with(0)
+            feed.set_icon(0, None)
+            self.assertIsNone(shop_marker(feed))
+
+    def test_missed_entry_repeats_only_the_local_walk_once(self):
+        path = RecordedRoute()
+        self.api.getbotsyncstate.return_value = "onfoot"
+        self.api.MoveToCoord.side_effect = range(1, 10)
+        def step(t):
+            now.return_value = t
+            pos = self.api.getbotposition()
+            self.assertIsNone(self.visit.prepare(self.api, "drive_shop", pos, goal=self.door, route=path))
+            path.tick(self.api, "drive_shop", True, None, door_target=self.visit.door)
+            if path.finish:
+                self.visit.stand(self.api)
+            else:
+                self.api.getbotposition.return_value = self.api.MoveToCoord.call_args.args
+        with patch("time.monotonic") as now:
+            step(0)
+            step(9.99)
+            self.api.MoveToCoord.assert_not_called()
+            for t in (10, 11, 12, 13, 14, 30, 90):
+                step(t)
+        self.assertEqual([list(c.args) for c in self.api.MoveToCoord.call_args_list],
+                         routes()["drive_shop.walk"]["points"][-4:])
+        self.assertEqual(path.finish, "door")
+        self.api.SendPickup.assert_not_called()
+        self.api.pickup_interact.assert_not_called()
+        self.api.sendchat.assert_not_called()
+
+    def test_no_repeat_after_pin_removal_progress_or_buy_task(self):
+        for marker, saved, stage in ((None, False, "drive_shop"), (self.door, True, "drive_shop"),
+                                     (self.door, False, "medkit_buy")):
+            with self.subTest(marker=marker, saved=saved, stage=stage):
+                path = Mock()
+                visit = ShopVisit("drive_shop", goal=self.door)
+                with patch("time.monotonic", return_value=0) as now:
+                    visit.stand(self.api)
+                    visit.progress_saved = saved
+                    now.return_value = 30
+                    visit.prepare(self.api, stage, self.door, goal=marker, route=path)
+                    path.repeat_door_approach.assert_not_called()
+                    self.assertFalse(visit.inside)
+
+    def test_transfer_while_walking_back_cancels_only_route_movement(self):
+        path = RecordedRoute()
+        self.api.getbotsyncstate.return_value = "onfoot"
+        self.api.MoveToCoord.return_value = 74
+        self.visit.prepare(self.api, "drive_shop", self.door, goal=self.door, route=path)
+        path.tick(self.api, "drive_shop", True, None, door_target=self.door)
+        with patch("time.monotonic", return_value=0) as now:
+            self.visit.stand(self.api)
+            now.return_value = 11
+            self.visit.prepare(self.api, "drive_shop", self.door, goal=self.door, route=path)
+            path.tick(self.api, "drive_shop", True, None, door_target=self.door)
+        self.api.getbottargetposition.return_value = self.api.MoveToCoord.call_args.args
+        hold = self.visit.prepare(self.api, "drive_shop", self.door, goal=None, route=path)
+        self.assertIn("жду переноса", hold)
+        path.tick(self.api, "drive_shop", not hold, None, door_target=self.door)
+        self.api.StopMoveToCoord.assert_called_once_with(movement_id=74)
+        self.api.getbotinterior.return_value = 1
+        self.assertIsNone(self.visit.prepare(self.api, "medkit_buy", (1545.65, 416.499, 1001.039), route=path))
+        self.assertTrue(self.visit.inside)

@@ -4,11 +4,14 @@ import time
 
 from story_gps import point
 from story_kiosk import START
+from story_shop import parking_marker
 
 ENTER_CAR = {"enter_first", "enter_style_car", "enter_second_car", "enter_return_car"}
 ENGINE_STAGES = {"enter_first", "start_engine", "drive_shop"}
 # From the driver prompt to the single /e in 1000164314 (81.548 to 86.082 in the capture).
 ENGINE_PROMPT_DELAY = 4.53
+# The door replaces the parking pin at 153.690, the driver exits at 154.318.
+SHOP_STOP_DELAY = 0.63
 # Standing position at the parking prompt, part 1, 00:36.
 PARKING = (2747.90, -2424.08, 21.83)
 
@@ -35,6 +38,7 @@ class StoryTransport:
         self.engine_sent_at = None
         self.engine_status = None
         self.engine_error = None
+        self.shop_stop_at = None
 
     def first_engine(self, api, stage):
         """Gate both GPS and recorded driving. /e toggles, so never retry blindly."""
@@ -171,6 +175,21 @@ class StoryTransport:
             return False
         race = gps.get("race")
         return not race or (point(race[0]) is not None and math.dist(pos, race[0]) <= 3)
+
+    def exit_at_shop(self, actions, api, goal):
+        if parking_marker(goal):
+            self.shop_stop_at = None
+            actions.status = "24/7 · видна метка парковки, жду метку двери"
+            return
+        # Let the last vehicle position settle, including when the server
+        # sends remove + replacement in separate updates or provides no GPS.
+        now = time.monotonic()
+        if self.shop_stop_at is None:
+            self.shop_stop_at = now
+        if now - self.shop_stop_at < SHOP_STOP_DELAY:
+            actions.status = "24/7 · остановился перед выходом из машины"
+            return
+        return self.exit(actions, api)
 
     def exit(self, actions, api):
         current = api.getbotvehicle()

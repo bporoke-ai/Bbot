@@ -24,7 +24,7 @@ from story_actions import StoryActions, foreman_answer, ITEM_TASKS, BUY_TASKS
 from story_interfaces import StoryMenus
 from story_transport import ENTER_CAR, StoryTransport
 from story_routes import RecordedRoute
-from story_shop import SHOP_STAGES, ShopVisit
+from story_shop import SHOP_STAGES, ShopVisit, parking_marker, shop_marker
 from story_kiosk import (FOOD_GUIDE_ID, GUIDE_CLOSE_PACKET, KIOSK_GUIDE_INTERFACE, KioskRun,
                          START as KIOSK_START, decode_food_rows)
 from story_gps import GPSFeed, DRIVE_TASKS, point as world_point
@@ -525,6 +525,11 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     @emitter.on("onNotification", sync=True)
     def on_notification(api, text, button, has_button):
         set_screen("Уведомление", text, (button,) if has_button else ())
+        if (shop_visit and menus.stage == "drive_shop" and not shop_visit.inside
+                and normalize(text).replace("ё", "е").rstrip(".") == "прогресс сохранен"):
+            pos = world_point(api.getbotposition())
+            if pos and math.dist(pos, shop_visit.door) <= 3:
+                shop_visit.progress_saved = True
 
     @emitter.on("onCallNotification", sync=True)
     def on_call_notification(api, header, text, button, notification_type):
@@ -1661,7 +1666,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                     with lock:
                         video_stage = menus.stage if story_started and story_guard.allowed and world_seen else None
                         live_road = story_gps_feed.race is not None
-                        shop_goal = story_gps_feed.snapshot()["goal"] if video_stage == "drive_shop" else None
+                        shop_goal = shop_marker(story_gps_feed) if video_stage == "drive_shop" else None
                         video_ready = (video_stage is not None and not story_disconnected and not manual
                                        and not (prompt and prompt.kind == "guide")
                                        and tutorial_walk_state != "manual_stage" and frozen is False
@@ -1680,7 +1685,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                 shop_pos = world_point(bot.api.getbotposition())
                                 if shop_visit is None or shop_visit.entrance != entrance:
                                     shop_visit = ShopVisit(entrance)
-                                trip_status = shop_visit.prepare(bot.api, video_stage, shop_pos, goal=shop_goal)
+                                trip_status = shop_visit.prepare(bot.api, video_stage, shop_pos,
+                                                                 goal=shop_goal, route=recording)
                                 if not shop_visit.inside:
                                     # The task may change to "buy" before the position update.
                                     route_stage = entrance
@@ -1912,7 +1918,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                     # Entering 24/7 is automatic, even when the transfer is delayed.
                                     story_actions.status = shop_visit.stand(action_api)
                                 elif recording.finish == "exit" and action_frozen is False:
-                                    action_note = transport.exit(story_actions, action_api)
+                                    if action_stage == "drive_shop":
+                                        action_note = transport.exit_at_shop(story_actions, action_api, shop_goal)
+                                    else:
+                                        action_note = transport.exit(story_actions, action_api)
                                 elif recording.finish in ("door", "interact") and can_walk:
                                     label = {"exit_shop": "Выход из 24/7", "exit_second_shop": "Выход из 24/7",
                                              "enter_mine": "Вход в шахту", "exit_mine": "Выход из шахты",
@@ -1938,11 +1947,14 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                                               action_checkpoint, action_icons)
                             elif (action_frozen is False and sync in ("vehicle", "driver", "invehicle") and
                                   (action_stage in ("medkit_buy", "canister", "enter_mine")
-                                   or (action_stage in ("drive_shop", "return_final")
+                                   or (action_stage in ("drive_shop", "return_final") and not parking_marker(shop_goal)
                                        and transport.at_destination(action_api, action_gps,
                                            slava_stand if action_stage == "return_final" else None)))):
                                 story_actions.gps.stop(action_api)
-                                action_note = transport.exit(story_actions, action_api)
+                                if action_stage == "drive_shop":
+                                    action_note = transport.exit_at_shop(story_actions, action_api, shop_goal)
+                                else:
+                                    action_note = transport.exit(story_actions, action_api)
                             elif action_stage in ITEM_TASKS:
                                 action_note = story_actions.tick_inventory(action_api, action_stage, action_inventory, action_inventory is not None)
                             elif action_stage in BUY_TASKS:
@@ -2133,6 +2145,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
             moving = ((walker is not None and walker.walking) or approach.move_id is not None
                       or (kiosk_run is not None and kiosk_run.move_id is not None))
             if story_mode and (kiosk_run is not None or story_actions.gps.owned or recording.move_id is not None
+                               or (menus.stage == "drive_shop" and recording.finish == "exit"
+                                   and transport.shop_stop_at is not None)
                                or menus.next_prompt() is not None or
                                menus.stage in ENTER_CAR | {"parking", "approach", "return_first", "start_engine",
                                                            "medkit_buy", "medkit_use"}):
