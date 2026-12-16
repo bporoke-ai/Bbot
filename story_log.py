@@ -64,6 +64,10 @@ def format_story_log(number, info, details, alive, compact=False):
     else:
         status = "В игре"
     lines.append("Статус: " + status)
+    failure = details.get("failure") or {}
+    if info.get("fatal") and not compact and failure.get("stage") == "open_connection_reply":
+        lines[-1] = "Статус: вход не состоялся"
+        lines.append("Подключение: " + clean(failure.get("reason"), 350))
     task = clean(details.get("tutorial_task"), 90 if compact else 250)
     prefix = "Задание: " if alive else "Последнее задание: "
     lines.append(prefix + (task or "ещё не получено"))

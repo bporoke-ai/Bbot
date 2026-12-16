@@ -51,7 +51,7 @@ class ProxySessionTests(unittest.TestCase):
                 process.kill()
                 process.wait()
 
-    def start_worker(self):
+    def start_worker(self, *, silent_first=False):
         listener = self.bound(socket.SOCK_STREAM, "127.0.0.2")
         listener.listen()
         game = self.bound(socket.SOCK_DGRAM)
@@ -60,9 +60,28 @@ class ProxySessionTests(unittest.TestCase):
         folder = TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         with patch.object(rakbot, "DATA", Path(folder.name)):
-            process, status = rakbot.launch(*target, "Demo_Profile", "existing", "example", proxy)
+            process, status = rakbot.launch(*target, "Demo_Profile", "existing", "example", proxy,
+                                             tutorial=silent_first, levelup=silent_first)
         self.addCleanup(self.stop_worker, process)
 
+        if silent_first:
+            # Simulate a stalled CONNECT, then a relay which accepts a wildcard
+            # association but only forwards UDP from a declared source port.
+            stalled, command = self.command(listener)
+            self.assertEqual(command[1], 1)
+            listener.settimeout(8)
+            first, command = self.command(listener)
+            self.assertEqual(command, b"\x05\x03\x00\x01" + bytes(6))
+            stalled.close()
+            relay = self.bound(socket.SOCK_DGRAM, "127.0.0.2")
+            first.sendall(b"\x05\x00\x00" + ipv4_header(relay.getsockname())[3:])
+            first.settimeout(20)
+            self.assertEqual(first.recv(1), b"", rakbot.read_account(status).get("failure"))
+            self.assertFalse(select.select([game], [], [], 0)[0])
+            self.assertTrue(select.select([relay], [], [], 0)[0])
+            self.assertEqual(relay.recv(1024), ipv4_header(target) + b"\x04BR")
+            listener.settimeout(3)
+            self.assertTrue(select.select([listener], [], [], 3)[0], rakbot.read_account(status).get("failure"))
         http, command = self.command(listener)
         self.assertEqual(command, b"\x05\x01\x00\x01" + socket.inet_aton(target[0]) + b"\x00\x50")
         http.sendall(b"\x05\x00\x00\x01" + bytes(6))
@@ -74,11 +93,13 @@ class ProxySessionTests(unittest.TestCase):
         http.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
         http.close()
         control, command = self.command(listener)
-        self.assertEqual(command, b"\x05\x03\x00\x01" + bytes(6))
-        return process, status, listener, control, game
+        self.assertEqual(command[:8], b"\x05\x03\x00\x01" + bytes(4))
+        source_port = int.from_bytes(command[8:], "big")
+        self.assertEqual(bool(source_port), silent_first)
+        return process, status, listener, control, game, source_port
 
     def test_no_direct_fallback_on_rejected_association(self):
-        process, status, listener, control, game = self.start_worker()
+        process, status, listener, control, game, _ = self.start_worker()
         control.sendall(b"\x05\x07\x00\x01" + bytes(6))
         self.assertEqual(process.wait(4), 1)
         self.assertFalse(select.select([game, listener], [], [], 0)[0])
@@ -90,7 +111,13 @@ class ProxySessionTests(unittest.TestCase):
         self.assertNotIn("alice", status.read_text())
 
     def test_worker_login_via_multihomed_proxy(self):
-        process, status, listener, control, game = self.start_worker()
+        self.login(silent_first=False)
+
+    def test_story_recovers_from_connect_timeout_and_silent_wildcard_relay(self):
+        self.login(silent_first=True)
+
+    def login(self, silent_first):
+        process, status, listener, control, game, source_port = self.start_worker(silent_first=silent_first)
         # Separate relay and control addresses, same negotiated UDP port.
         relay = self.bound(socket.SOCK_DGRAM)
         port = relay.getsockname()[1]
@@ -107,6 +134,8 @@ class ProxySessionTests(unittest.TestCase):
             self.assertTrue(packet.startswith(header))
             if client is None:
                 client = source
+                if silent_first:
+                    self.assertEqual(source[1], source_port)
             self.assertEqual(source, client)
             return packet[len(header):]
 
@@ -136,6 +165,7 @@ class ProxySessionTests(unittest.TestCase):
                 break
         report = rakbot.read_account(status)
         self.assertEqual(report.get("state"), "authenticated", report.get("failure"))
+        self.assertIsNone(report["failure"])
         self.assertEqual(report["proxy_status"]["http"], 200)
         self.assertGreaterEqual(report["proxy_status"]["received"], 6)
         self.assertNotIn("alice", status.read_text())

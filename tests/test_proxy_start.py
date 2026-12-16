@@ -95,3 +95,17 @@ class ProxyStartTests(unittest.IsolatedAsyncioTestCase):
                 env = spawn.call_args.kwargs["env"]
                 self.assertEqual(env.get("_BBOT_WORKER_PROXY"), None if cbt else proxy)
                 self.assertNotIn("alice", str(spawn.call_args.args))
+
+    async def test_initial_story_timeout_has_full_diagnostics_and_no_story_restart(self):
+        reason = ("Нет UDP-ответа от игры. Повтор с указанием порта. UDP отправлено 5, получено 0, "
+                  "отброшено 0. HTTP — SOCKS5 CONNECT: истекло время ожидания ответа")
+        details = dict(state="handshake_timeout", failure=dict(
+            code="handshake_timeout", stage="open_connection_reply", reason=reason))
+        self.status.write_text(json.dumps(details))
+        info = dict(story=True, restarts=0)
+        chat = NS(send_message=AsyncMock())
+        await self.m.run_levelup(self.shared, chat, 1, "192.0.2.9", 5125,
+                                 "Demo_Test", "example", URL, info)
+        self.launch.assert_called_once()
+        self.assertIn("Вход не состоялся", chat.send_message.await_args.args[0])
+        self.assertIn(reason, self.m.format_story_log(1, info, details, False))

@@ -464,7 +464,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not allowed(update) or update.effective_chat is None or update.effective_chat.type != "private":
         return
     context.user_data.clear()
-    await show_screen(update, "🤖 Bbot · Киоск v4\n\nВыберите раздел:\n👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n⬆️ Level UP — с сюжетом или без него\n📊 Статус — управление и обучение", reply_markup=menu())
+    await show_screen(update, "🤖 Bbot · Киоск v4 · Сеть v2\n\nВыберите раздел:\n👤 Существующий аккаунт — вход\n🤖 Авто — новые аккаунты\n⬆️ Level UP — с сюжетом или без него\n📊 Статус — управление и обучение", reply_markup=menu())
 
 
 async def begin_mode(update, context, mode):
@@ -821,7 +821,8 @@ async def run_batch(shared, accounts, ip, port, mode, progress, proxy=None, tuto
                          "endpoint": f"{ip}:{port}", "proxy": bool(proxy), "tutorial_enabled": tutorial,
                          "cbt_group": group}
                 entries[number] = entry
-                deadline = asyncio.get_running_loop().time() + (cbt_group.LOGIN_TIMEOUT if group else 60)
+                timeout = cbt_group.LOGIN_TIMEOUT if group else (90 if proxy else 60)
+                deadline = asyncio.get_running_loop().time() + timeout
                 while not shared["stop_launch"] and process.poll() is None:
                     state = read_state(entry)
                     details = read_status(entry)
@@ -1214,7 +1215,8 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
                     elif state in LEVELUP_FAILED:
                         break
                     elif online_at is None:
-                        info["event"] = connecting
+                        retry = (details.get("proxy_status") or {}).get("announced_port")
+                        info["event"] = "повтор SOCKS5 с указанием UDP-порта" if retry else connecting
                         if loop.time() >= deadline:
                             entry["launch_timeout"] = True
                             break
@@ -1237,6 +1239,9 @@ async def run_levelup(shared, chat, number, ip, port, nick, password, proxy, inf
                 await fatal_stop(f"{failure.get('stage', 'SOCKS5')} — {reason}")
                 return
             if info.get("story"):
+                if failure.get("stage") == "open_connection_reply" and online_at is None:
+                    await fatal_stop(f"Вход не состоялся. {reason}")
+                    return
                 await fatal_stop(f"Сюжет остановлен без переподключения. {reason}")
                 return
             fatal = None
@@ -1476,7 +1481,7 @@ def format_status(number, entry):
     if isinstance(failure, dict):
         lines.append(f"Ошибка: {failure.get('stage', '?')} — {failure.get('reason', '?')}"[:350])
     if entry.get("launch_timeout"):
-        lines.append("Превышено время ожидания входа (60 сек.)")
+        lines.append("Превышено время ожидания входа")
     if entry.get("levelup"):
         lines.extend(["", levelup_summary(entry, details)])
     else:
