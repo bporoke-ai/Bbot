@@ -5,10 +5,13 @@ import time
 from functools import lru_cache
 from pathlib import Path
 
+from game_interaction import sync_standing
 from story_gps import point
 
 # The last two samples on either side of the 24/7 curb are only 0.23 m apart.
 DOOR_TOLERANCE = 0.10
+ENTRY_LEGS = {"drive_shop.walk", "enter_shop.walk", "enter_mine.walk"}
+EXIT_LEGS = {"exit_shop.walk", "exit_second_shop.walk", "exit_mine.walk"}
 
 
 @lru_cache(maxsize=1)
@@ -24,13 +27,40 @@ class RecordedRoute:
         self.move_id = None
         self.index = 0
         self.failed = False
+        self.transferred = False
         self.finish = None
         self.status = None
 
+    def _stop_owned(self, api, movement):
+        if movement is not None:
+            api.StopMoveToCoord(movement_id=movement)
+            if self.move_id == movement:
+                self.move_id = None
+
     def stop(self, api):
-        if self.move_id is not None:
-            api.StopMoveToCoord(movement_id=self.move_id)
-            self.move_id = None
+        self._stop_owned(api, self.move_id)
+
+    def on_transfer(self, api, *, position=None, interior=None):
+        """Cancel the old door step before the next movement update in the new world."""
+        movement = self.move_id
+        entering = self.key in ENTRY_LEGS
+        if not (entering or self.key in EXIT_LEGS) or (movement is None and self.finish != "door"):
+            return
+        # Door steps are at most 15 m. A local correction is not a transfer.
+        changed = type(interior) is int and (interior > 0 if entering else interior == 0)
+        target = self.requested if movement is not None else routes()[self.key]["points"][-1]
+        if changed or (position is not None and math.dist(position, target) > 15):
+            self.transferred = True
+            self.finish = None
+            self._stop_owned(api, movement)
+
+    def sync_marker(self, api):
+        """Report a recorded stop before the normal interaction at the marker."""
+        if self.transferred or self.finish not in ("door", "interact"):
+            return False
+        target = routes()[self.key]["points"][-1]
+        inside = self.key in EXIT_LEGS or self.key in {"uniform.walk", "deliver_ore.walk", "quit_mine.walk"}
+        return sync_standing(api, target, 0.45, inside=inside)
 
     def fail(self, api, reason):
         self.failed = True
@@ -66,6 +96,7 @@ class RecordedRoute:
             self.key = key
             self.index = None
             self.failed = False
+            self.transferred = False
             self.finish = self.status = None
         leg = routes().get(key)
         if not leg:
@@ -74,6 +105,9 @@ class RecordedRoute:
             self.stop(api)
             return False
         if self.failed:
+            return True
+        if self.transferred:
+            self.status = "Маршрут · переход начался, жду смены задания"
             return True
 
         vehicle = mode == "vehicle"

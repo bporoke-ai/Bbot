@@ -14,6 +14,9 @@ class ShopTests(unittest.TestCase):
     def setUp(self):
         self.api = Mock()
         self.api.session.connected = True
+        self.api.session.sync.enabled = True
+        self.api.session.players.bot.frozen = False
+        self.api.GetDialog.return_value = None
         self.api.getbotinterior.return_value = 0
         self.api.getbottargetposition.return_value = None
         self.api.getallpickups.return_value = {}
@@ -102,6 +105,9 @@ class ShopTests(unittest.TestCase):
 
     def test_counter_needs_one_live_pickup_and_never_repeats(self):
         position = (1547.72, 414.56, 1001.04)
+        self.api.getbotsyncstate.return_value = "onfoot"
+        self.api.getbotinterior.return_value = 1
+        self.api.getbotposition.return_value = position
         row = dict(x=1547.13, y=414.24, z=1001.04, model_id=1314, spawn_type=23)
         actions = StoryActions()
         for options in ({1: dict(row, model_id=19132)}, {1: row, 2: row}, {1: dict(row, z=999)}):
@@ -112,6 +118,7 @@ class ShopTests(unittest.TestCase):
         for _ in range(2):
             actions.tick_shop(self.api, "medkit_buy", [], position, True)
         self.api.SendPickup.assert_called_once_with(404)
+        self.api.session.sync.send_player_sync.assert_called_once_with()
         self.api.sendchat.assert_not_called()
 
     def test_medkit_row_is_selected_by_name_and_price(self):
@@ -187,6 +194,7 @@ class ShopTests(unittest.TestCase):
         self.api.sendchat.assert_called_once_with("/e")
 
     def test_wait_starts_only_after_stopping_at_marker(self):
+        self.api.getbotsyncstate.return_value = "onfoot"
         self.visit.prepare(self.api, "drive_shop", self.door)
         self.api.getbottargetposition.return_value = self.door
         self.assertIn("жду остановки", self.visit.stand(self.api))
@@ -194,8 +202,10 @@ class ShopTests(unittest.TestCase):
         self.api.getbotposition.return_value = (self.door[0]+1, *self.door[1:])
         self.assertIn("ещё не на точке", self.visit.stand(self.api))
         self.assertIsNone(self.visit.arrived)
+        self.api.session.sync.send_player_sync.assert_not_called()
 
     def test_entry_timeout_and_log(self):
+        self.api.getbotsyncstate.return_value = "onfoot"
         self.api.getallpickups.return_value = {81: dict(zip("xyz", self.door))}
         self.visit.prepare(self.api, "drive_shop", self.door)
         with patch("time.monotonic") as clock:
@@ -203,6 +213,7 @@ class ShopTests(unittest.TestCase):
                 clock.return_value = now
                 status = self.visit.stand(self.api)
         self.api.getallpickups.assert_not_called()
+        self.api.session.sync.send_player_sync.assert_called_once_with()
         self.api.SendPickup.assert_not_called()
         self.api.pickup_interact.assert_not_called()
         details = {"story_shop": self.visit.snapshot(), "story_progress": {"stage_id": "drive_shop"},
@@ -214,8 +225,11 @@ class ShopTests(unittest.TestCase):
         self.assertNotIn("пикап", log.lower())
 
     def test_both_shops_wait_for_automatic_transfer_despite_nearby_pickup(self):
+        self.api.getbotsyncstate.return_value = "onfoot"
         for entrance, purchase in (("drive_shop", "medkit_buy"), ("enter_shop", "repair_buy")):
             with self.subTest(entrance=entrance):
+                self.api.reset_mock()
+                self.api.getbotinterior.return_value = 0
                 visit = ShopVisit(entrance)
                 door = visit.door
                 self.api.getbotposition.return_value = door
@@ -229,13 +243,24 @@ class ShopTests(unittest.TestCase):
                 self.api.SendPickup.assert_not_called()
                 self.api.pickup_interact.assert_not_called()
                 self.assertFalse(visit.inside)
-                self.assertIsNone(visit.prepare(self.api, purchase, (1545.65, 416.5, 1001.04)))
+                self.api.session.sync.send_player_sync.assert_called_once_with()
+                entry = (1545.65, 416.5, 1001.04)
+                self.api.getbotposition.return_value = entry
+                self.assertIn("жду смены интерьера", visit.prepare(self.api, purchase, entry))
+                self.assertFalse(visit.inside)
+                self.api.getbotinterior.return_value = 1
+                for _ in range(3):
+                    self.assertIsNone(visit.prepare(self.api, purchase, entry))
+                self.assertEqual(self.api.session.sync.send_player_sync.call_count, 2)
                 self.assertTrue(visit.inside)
 
     def test_interior_id_before_player_position(self):
+        self.api.getbotsyncstate.return_value = "onfoot"
         self.api.getbotinterior.return_value = 3
         self.assertIn("жду координаты", self.visit.prepare(self.api, "medkit_buy", self.door))
         self.assertFalse(self.visit.inside)
+        self.api.session.sync.send_player_sync.assert_not_called()
+        self.api.getbotposition.return_value = (1545.65, 416.5, 1001.04)
         self.assertIsNone(self.visit.prepare(self.api, "medkit_buy", (1545.65, 416.5, 1001.04)))
         self.assertTrue(self.visit.inside)
 
@@ -348,6 +373,7 @@ class ShopTests(unittest.TestCase):
         self.api.sendchat.assert_not_called()
 
     def test_no_repeat_after_pin_removal_progress_or_buy_task(self):
+        self.api.getbotsyncstate.return_value = "onfoot"
         for marker, saved, stage in ((None, False, "drive_shop"), (self.door, True, "drive_shop"),
                                      (self.door, False, "medkit_buy")):
             with self.subTest(marker=marker, saved=saved, stage=stage):
@@ -377,6 +403,105 @@ class ShopTests(unittest.TestCase):
         self.assertIn("жду переноса", hold)
         path.tick(self.api, "drive_shop", not hold, None, door_target=self.door)
         self.api.StopMoveToCoord.assert_called_once_with(movement_id=74)
+        self.api.getbottargetposition.return_value = None
+        self.api.getbotposition.return_value = (1545.65, 416.499, 1001.039)
         self.api.getbotinterior.return_value = 1
         self.assertIsNone(self.visit.prepare(self.api, "medkit_buy", (1545.65, 416.499, 1001.039), route=path))
         self.assertTrue(self.visit.inside)
+
+    def test_door_does_not_report_when_not_ready(self):
+        send = self.api.session.sync.send_player_sync
+        self.visit.stand(self.api)  # In a car.
+        self.api.getbotsyncstate.return_value = "onfoot"
+        self.api.session.connected = False
+        self.visit.stand(self.api)
+        self.api.session.connected = True
+        self.api.session.sync.enabled = False
+        self.visit.stand(self.api)
+        self.api.session.sync.enabled = True
+        self.api.session.players.bot.frozen = True
+        self.visit.stand(self.api)
+        self.api.session.players.bot.frozen = False
+        self.api.getbotinterior.return_value = 1
+        self.visit.stand(self.api)
+        send.assert_not_called()
+        self.assertIsNone(self.visit.arrived)
+        self.api.getbotinterior.return_value = 0
+        send.side_effect = [OSError(), False, None]
+        self.visit.stand(self.api)
+        self.assertIsNone(self.visit.arrived)
+        self.visit.stand(self.api)
+        self.assertIsNone(self.visit.arrived)
+        self.visit.stand(self.api)
+        self.visit.stand(self.api)
+        self.assertEqual(send.call_count, 3)
+        self.assertIsNotNone(self.visit.arrived)
+        self.api.setbotposition.assert_not_called()
+
+    def test_counter_and_exit_report_position_before_the_live_pickup(self):
+        self.api.getbotsyncstate.return_value = "onfoot"
+        self.api.getbotinterior.return_value = 1
+        counter = (1547.13, 414.24, 1001.04)
+        inside_exit = (1544.05, 416.30, 1001.04)
+        actions = StoryActions()
+        order = []
+        self.api.session.sync.send_player_sync.side_effect = lambda: order.append(self.api.getbotposition())
+        self.api.SendPickup.side_effect = lambda key: order.append(key)
+        for buy, leave, key in (("medkit_buy", "exit_shop", 615), ("repair_buy", "exit_second_shop", 287)):
+            self.api.getallpickups.return_value = {
+                key: dict(model_id=1314, spawn_type=23, x=counter[0], y=counter[1], z=counter[2]),
+                key+1: dict(model_id=19132, spawn_type=23, x=inside_exit[0], y=inside_exit[1], z=inside_exit[2])}
+            self.api.getbotposition.return_value = counter
+            for _ in range(3):
+                actions.tick_shop(self.api, buy, [], counter, True)
+            self.api.getbotposition.return_value = inside_exit
+            for _ in range(3):
+                actions.tick_shop_exit(self.api, leave)
+            self.assertEqual(order, [counter, key, inside_exit, key + 1])
+            order.clear()
+        self.api.pickup_interact.assert_not_called()
+        self.api.sendchat.assert_not_called()
+
+    def test_pickup_disappears_during_sync_or_player_leaves(self):
+        pos = (1547.13, 414.24, 1001.04)
+        self.api.getbotsyncstate.return_value = "onfoot"
+        self.api.getbotinterior.return_value = 1
+        self.api.getbotposition.return_value = pos
+        row = dict(model_id=1314, spawn_type=23, x=pos[0], y=pos[1], z=pos[2])
+        self.api.getallpickups.return_value = {5: row}
+        self.api.session.sync.send_player_sync.side_effect = self.api.getallpickups.return_value.clear
+        actions = StoryActions()
+        actions.tick_shop(self.api, "medkit_buy", [], pos, True)
+        self.api.SendPickup.assert_not_called()
+        self.api.getallpickups.return_value = {87: row}
+        self.api.getbotposition.return_value = self.door
+        actions.tick_shop(self.api, "medkit_buy", [], pos, True)
+        self.api.SendPickup.assert_not_called()
+        self.api.getbotposition.return_value = pos
+        actions.tick_shop(self.api, "medkit_buy", [], pos, True)
+        self.api.SendPickup.assert_called_once_with(87)
+
+    def test_exiting_on_marker_without_pickup_never_sends_an_arbitrary_id(self):
+        actions = StoryActions()
+        self.api.getbotsyncstate.return_value = "onfoot"
+        self.api.getbotinterior.return_value = 1
+        self.api.getbotposition.return_value = (1544.19, 416.25, 1001.04)
+        wrong = dict(x=1544.05, y=416.30, z=1001.04, model_id=1314, spawn_type=23)
+        right = dict(wrong, model_id=19132)
+        for rows in ({}, {75: wrong}, {4: right, 5: right}, {4: dict(right, pickup_id=99)}):
+            self.api.getallpickups.return_value = rows
+            actions.tick_shop_exit(self.api, "exit_shop")
+        self.api.session.sync.send_player_sync.assert_called_once_with()
+        self.api.SendPickup.assert_not_called()
+        self.api.pickup_interact.assert_not_called()
+
+    def test_retry_finishes_inward_step_after_marker_disappears(self):
+        self.api.getbotsyncstate.return_value = "onfoot"
+        path = RecordedRoute()
+        self.api.MoveToCoord.return_value = 32
+        self.visit.retried = self.visit.stepping_back = True
+        for pos, goal in [((2306.45, -1912.08, 21.85), self.door), ((2308.83, -1911.50, 22.01), None)]:
+            self.api.getbotposition.return_value = pos
+            self.assertIsNone(self.visit.prepare(self.api, "drive_shop", pos, goal=goal, route=path))
+        path.tick(self.api, "drive_shop", True, None, door_target=self.door)
+        self.assertEqual(self.api.MoveToCoord.call_args.args, self.door)

@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 from zipfile import ZipFile
-from game_interaction import CONTEXT_INTERACTION, InteractionReply, nearby_interaction_points
+from game_interaction import CONTEXT_INTERACTION, InteractionReply, nearby_interaction_points, sync_standing
 from rpc_analysis import Analysis
 from transport_diagnostics import TutorialTransportDiagnostics
 from levelup import LevelUpWalker
@@ -24,7 +24,7 @@ from story_actions import StoryActions, foreman_answer, ITEM_TASKS, BUY_TASKS
 from story_interfaces import StoryMenus
 from story_transport import ENTER_CAR, StoryTransport
 from story_routes import RecordedRoute
-from story_shop import SHOP_STAGES, ShopVisit, parking_marker, shop_marker
+from story_shop import SHOP_EXITS, SHOP_STAGES, ShopVisit, parking_marker, shop_marker
 from story_kiosk import (FOOD_GUIDE_ID, GUIDE_CLOSE_PACKET, KIOSK_GUIDE_INTERFACE, KioskRun,
                          START as KIOSK_START, decode_food_rows)
 from story_gps import GPSFeed, DRIVE_TASKS, point as world_point
@@ -655,6 +655,13 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
 
     def send_kiosk_request(api, action, pickup_id):
         method = "pickup" if action == "pickup" else "interact"
+        if story_mode and method == "pickup":
+            row = api.getallpickups().get(pickup_id)
+            target = world_point([row.get(k) for k in "xyz"]) if isinstance(row, dict) else None
+            if not target or not sync_standing(api, target, 1.5, inside=False):
+                return False
+            if api.getallpickups().get(pickup_id) != row:
+                return False
         rpc = "picked_up_pickup" if method == "pickup" else "picked_up_interact"
         label = "repeat" if action == "interact_after_guide" else action
         transport_diagnostics.watch(PacketBuilder.rpc_build(rpc, pickup_id),
@@ -1010,6 +1017,14 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
         with lock:
             server_position = [x, y, z]
             note("Сервер прислал координаты")
+        # Stopping a route can synchronously call on_move_end, which takes lock.
+        if story_mode:
+            recording.on_transfer(api, position=world_point((x, y, z)))
+
+    @emitter.on("OnSetInterior", sync=True)
+    def on_interior(api, interior_id):
+        if story_mode:
+            recording.on_transfer(api, interior=interior_id)
 
     @emitter.on("onRegistrationState", sync=True)
     def on_registration(api, state):
@@ -1680,6 +1695,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         route_stage = video_stage
                         if video_ready:
                             trip_status = transport.first_engine(bot.api, video_stage)
+                            if video_stage in SHOP_EXITS and bot.api.getbotinterior() == 0:
+                                trip_status = "24/7 · вышел из интерьера, жду следующую цель"
                             if video_stage in SHOP_STAGES and bot.api.getbotsyncstate() == "onfoot" and not trip_status:
                                 entrance = SHOP_STAGES[video_stage]
                                 shop_pos = world_point(bot.api.getbotposition())
@@ -1917,18 +1934,23 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                 elif recording.finish == "door" and action_stage in SHOP_STAGES:
                                     # Entering 24/7 is automatic, even when the transfer is delayed.
                                     story_actions.status = shop_visit.stand(action_api)
+                                elif recording.finish == "door" and action_stage in SHOP_EXITS and can_walk:
+                                    action_note = story_actions.tick_shop_exit(action_api, action_stage)
                                 elif recording.finish == "exit" and action_frozen is False:
                                     if action_stage == "drive_shop":
                                         action_note = transport.exit_at_shop(story_actions, action_api, shop_goal)
                                     else:
                                         action_note = transport.exit(story_actions, action_api)
                                 elif recording.finish in ("door", "interact") and can_walk:
-                                    label = {"exit_shop": "Выход из 24/7", "exit_second_shop": "Выход из 24/7",
-                                             "enter_mine": "Вход в шахту", "exit_mine": "Выход из шахты",
+                                    label = {"enter_mine": "Вход в шахту", "exit_mine": "Выход из шахты",
                                              "uniform": "Рабочая форма", "deliver_ore": "Лента сдачи руды",
                                              "quit_mine": "Прораб"}.get(action_stage, "Точка задания")
-                                    action_note = story_actions._once("route_interaction",
-                                        lambda: send_interaction(action_api, CONTEXT_INTERACTION, label), label)
+                                    if "route_interaction" not in story_actions.sent:
+                                        if recording.sync_marker(action_api):
+                                            action_note = story_actions._once("route_interaction",
+                                                lambda: send_interaction(action_api, CONTEXT_INTERACTION, label), label)
+                                        else:
+                                            story_actions.status = f"{label} · жду остановки на метке"
                                     elapsed = int(recording.clock() - recording.arrived_at)
                                     if (elapsed >= 10 and action_note is None and "ошибка" not in story_actions.status
                                             and "отклонён" not in story_actions.status):

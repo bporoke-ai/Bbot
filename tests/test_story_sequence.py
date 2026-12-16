@@ -235,6 +235,11 @@ class StorySequence(unittest.TestCase):
         diagnostics = rakbot.TutorialTransportDiagnostics()
         api.session.players.bot.frozen = False
         api.session.connected = True
+        api.session.sync.enabled = True
+        reports = []
+        def report_position():
+            reports.append((api.getbotinterior(), api.getbotposition()))
+        api.session.sync.send_player_sync.side_effect = report_position
         api.getbotposition.return_value = ROUTES[3].spawn
         api.getbotsyncstate.return_value = "onfoot"
         api.getbottargetposition.return_value = api.GetDialog.return_value = None
@@ -333,6 +338,9 @@ class StorySequence(unittest.TestCase):
             return True
         arrived_at = scans_at_door = None
         def counter(key):
+            if key == 93:
+                events.append("exit_pickup")
+                return
             events.append("counter")
             api.GetDialog.return_value = dict(dialog_id=0, dialog_style=4, dialog_title="{0099FF}Магазин 24/7",
                 dialog_button1="Купить", dialog_button2="",
@@ -369,6 +377,7 @@ class StorySequence(unittest.TestCase):
                 api.getbotposition.return_value = (1545.65, 416.499, 1001.039)
                 callbacks["on_position"](api, *api.getbotposition())
                 api.getbotinterior.return_value = 1
+                callbacks["on_interior"](api, 1)
                 quest(6)
                 api.getallpickups.return_value = {
                     93: dict(x=1544.05, y=416.30, z=1001.04, model_id=19132, spawn_type=23),
@@ -379,10 +388,12 @@ class StorySequence(unittest.TestCase):
             elif events[-1] == "medkit_use" and api.inventory_action.called:
                 callbacks["on_ui"](api, 33, {"c": 1})
                 quest(8)
-            elif events[-1] == "exit_shop" and api.getbotposition()[0] < 1544.5:
+            elif events[-1] == "exit_pickup":
                 events.append("outside")
                 api.getbotposition.return_value = (2307.36, -1912.12, 21.85)
                 api.getbotinterior.return_value = 0
+                callbacks["on_interior"](api, 0)
+                callbacks["on_position"](api, *api.getbotposition())
                 callbacks["on_ui"](api, 39, {"c": 1})
                 callbacks["on_ui"](api, 65, phone)
             elif events[-1] == "outside" and api.send_call_notification_response.call_count == 2:
@@ -484,7 +495,7 @@ class StorySequence(unittest.TestCase):
                 self.assertIsNotNone(door_shown, "Вышел из машины до смены метки парковки на дверь")
                 self.assertIsNotNone(door_removed)
                 expected.extend(["exit", "medkit_buy", "counter", "purchase", "medkit_use", "exit_shop",
-                                 "outside", "second_call", "reboard"])
+                                 "exit_pickup", "outside", "second_call", "reboard"])
                 self.assertEqual(events, expected, str((details["story_action_status"], details["tutorial_trace"])))
                 self.assertGreaterEqual(driver_times[1] - driver_times[0], 4.53)
                 api.sendchat.assert_called_once_with("/e")
@@ -492,7 +503,11 @@ class StorySequence(unittest.TestCase):
                 self.assertEqual(api.send_call_notification_response.call_args_list,
                                  [call(notification_type=2, button=1)] * 2)
                 self.assertEqual(api.session.send_json.call_args_list, [call(87, {"c": 1}, packet_name=GUIDE_CLOSE_PACKET)] * 3)
-                api.SendPickup.assert_called_once_with(94)
+                self.assertEqual(api.SendPickup.call_args_list, [call(94), call(93)])
+                self.assertEqual(reports[-4:], [(0, door), (1, (1545.65, 416.499, 1001.039)),
+                                                 (1, (1547.72, 414.56, 1001.04)),
+                                                 (1, (1544.19, 416.25, 1001.04))])
+                self.assertEqual(api.pickup_interact.call_count, interactions_at_exit[0])
                 self.assertEqual(api.SendDialogResponse.call_args_list, [call(r=1,l=0), call(r=1,l=1)])
                 self.assertEqual(api.open_inventory.call_count, 2)
                 api.send_json.assert_called_once_with(33, {"t": 16})
@@ -506,6 +521,7 @@ class StorySequence(unittest.TestCase):
                                                    details["tutorial_trace"])))
             if visit:
                 api.SendPickup.assert_not_called()
+                self.assertEqual(reports.count((0, door)), 2 if visit == "missed" else 1)
                 self.assertEqual(api.pickup_interact.call_count, interactions_at_exit[0])
                 self.assertEqual(api.sendchat.call_args_list, [call("/e"), call("/buy")])
                 self.assertEqual(api.getbotposition(), (1547.72, 414.56, 1001.04))

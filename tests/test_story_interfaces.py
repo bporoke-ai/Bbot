@@ -577,10 +577,16 @@ class OtherMenus(unittest.TestCase):
         self.assertTrue(self.actions.pending_dialog(dict(d, updated_at=2)))
 
     def test_shop_only_at_named_counter(self):
+        self.api.getbotsyncstate.return_value = "onfoot"
+        self.api.getbotinterior.return_value = 1
+        self.api.session.connected = self.api.session.sync.enabled = True
+        self.api.session.players.bot.frozen = False
         label = dict(text="Список\nтоваров\n{00FFFF}Введите /buy", position=(5, 5, 1))
         for pos in [(0, 0, 0), (5, 5, 0), (5, 5, 0)]:
+            self.api.getbotposition.return_value = pos
             self.actions.tick_shop(self.api, "medkit_buy", [label], pos, True)
         self.api.MoveToCoord.assert_called_once()
+        self.api.session.sync.send_player_sync.assert_called_once_with()
         self.api.sendchat.assert_called_once_with("/buy")
 
     def test_inventory_quantity_and_no_ambiguous_slot(self):

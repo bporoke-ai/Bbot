@@ -6,12 +6,13 @@ import math
 import re
 import time
 from pathlib import Path
+from game_interaction import standing_at, sync_standing
 from story_guard import skip_label, task_key
 from story_gps import LiveGPSDriver
 from story_mine import MineController
 from story_kiosk import GUIDE_MENU_WAIT, FOOD_GUIDE_ID, HINT_BUTTONS, KIOSK_GUIDE_INTERFACE, PRICE, food_choice, food_dialog_row, hint_button
 from story_interfaces import MenuControls
-from story_shop import counter_pickup
+from story_shop import MEDKIT_COUNTER, SHOP_EXIT, SHOP_EXITS, shop_pickup
 
 BUY_TASKS = {"medkit_buy": ("аптечка",),
              "repair_buy": ("ремонтный набор",)}
@@ -368,16 +369,47 @@ class StoryActions:
             return result
         return self._once(key, respond, label, dialog_hint=(key == "food_hint"))
 
+    def _shop_position(self, api, target, radius):
+        if "shop_position" in self.sent:
+            return standing_at(api, target, radius, inside=True)
+        if not sync_standing(api, target, radius, inside=True):
+            self.status = "24/7 · жду остановки и синхронизации в магазине"
+            return False
+        self.sent.add("shop_position")
+        self.status = "24/7 · координаты отправлены, жду ответ игры"
+        return True
+
+    def _shop_pickup(self, api, *, leaving=False):
+        # Read the live pickup after the position update. A transfer or a
+        # dialog can happen during the update, and IDs change on every visit.
+        pickup = shop_pickup(api, api.getbotposition(), leaving=leaving)
+        if pickup is None:
+            return None
+        target = SHOP_EXIT if leaving else MEDKIT_COUNTER
+        if (not standing_at(api, target, 1.5, inside=True) or self.pending_dialog(api.GetDialog())):
+            return None
+        label = "Выход из 24/7" if leaving else "Открытие 24/7 у прилавка"
+        return self._once("shop", lambda: api.SendPickup(pickup), f"{label} · ID {pickup}")
+
+    def tick_shop_exit(self, api, stage):
+        if self.disconnected or stage not in SHOP_EXITS:
+            return None
+        self.enter(stage)
+        if "shop" not in self.sent and self._shop_position(api, SHOP_EXIT, 0.8):
+            return self._shop_pickup(api, leaving=True)
+
     def tick_shop(self, api, stage, labels, position, ready):
         if self.disconnected or stage not in BUY_TASKS or not ready or not valid_point(position):
             return None
         self.enter(stage)
         if "dialog" in self.sent or "shop" in self.sent or api.getbottargetposition() is not None:
             return None
-        if stage == "medkit_buy":
-            pickup = counter_pickup(api, position)
-            if pickup is not None:
-                return self._once("shop", lambda: api.SendPickup(pickup), "Открытие 24/7 у прилавка")
+        if math.dist(position, MEDKIT_COUNTER) <= 1.5:
+            if not self._shop_position(api, MEDKIT_COUNTER, 1.5):
+                return None
+            pickup_note = self._shop_pickup(api)
+            if pickup_note or self.pending_dialog(api.GetDialog()):
+                return pickup_note
         # The command is visible on the counter's 3D label at 02:01 of part 1.
         counters = [l["position"] for l in labels if isinstance(l, dict)
                     and clean(l.get("text")) in ("список товаров введите /buy", "список товаров введите: /buy")
@@ -392,7 +424,8 @@ class StoryActions:
             return self._once("counter", lambda: api.MoveToCoord(x, y, position[2], mode="walk",
                               randomization=0, stop_on_dialog=True, completion_distance=0.6),
                               "Подход к прилавку 24/7")
-        return self._once("shop", lambda: api.sendchat("/buy"), "Открытие магазина 24/7")
+        if self._shop_position(api, (x, y, position[2]), 1.5):
+            return self._once("shop", lambda: api.sendchat("/buy"), "Открытие магазина 24/7")
 
     def tick_inventory(self, api, stage, items, inventory_open):
         if self.disconnected or stage not in ITEM_TASKS:

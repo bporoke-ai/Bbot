@@ -11,6 +11,33 @@ NEARBY_RADIUS = 2.0
 MAX_EVENTS = 12
 
 
+def standing_at(api, target, radius, *, inside):
+    """Check the current player, including the side of an interior transition."""
+    session = api.session
+    if (session.connected is not True or session.sync.enabled is not True
+            or session.players.bot.frozen is True or api.getbotsyncstate() != "onfoot"
+            or api.getbottargetposition() is not None):
+        return False
+    interior = api.getbotinterior()
+    pos = point(api.getbotposition())
+    return (type(interior) is int and interior >= 0 and (interior > 0) == inside
+            and pos is not None and math.dist(pos, target) <= radius)
+
+
+def sync_standing(api, target, radius, *, inside):
+    """Flush the engine's real on-foot position once, without setting coordinates."""
+    if not standing_at(api, target, radius, inside=inside):
+        return False
+    # send_player_sync also advances any active movement. Only call it at rest.
+    try:
+        delivered = api.session.sync.send_player_sync()
+    except OSError:
+        return False
+    if delivered is False:
+        return False
+    return standing_at(api, target, radius, inside=inside)
+
+
 def nearby_interaction_points(api):
     position = point(api.getbotposition())
     if position is None:
