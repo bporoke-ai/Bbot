@@ -33,6 +33,13 @@ class StoryTransport:
     def __init__(self):
         self.before_call = None
         self.car = None
+        self.parked = None
+        self.return_since = None
+        self.return_move = None
+        self.walk_attempts = self.board_attempts = 0
+        self.retry_at = self.next_walk = 0.0
+        self.return_error = None
+        self.return_state = "жду машину"
         self.driver_confirmed_at = None
         self.engine_prompt_seen = False
         self.engine_sent_at = None
@@ -57,6 +64,9 @@ class StoryTransport:
         if seat.get("seat_id") != 0:
             self.driver_confirmed_at = None
             return "Двигатель · персонаж не на месте водителя"
+        # The server may put the player on foot before the local exit request.
+        if stage == "drive_shop":
+            self.parked = self.car
         if self.engine_error:
             return self.engine_error
         if self.engine_sent_at is None:
@@ -113,7 +123,94 @@ class StoryTransport:
         if self.before_call is None:
             self.before_call = set(api.getallvehicles())
 
-    def enter(self, actions, api, stage, checkpoint, icons):
+    def driving_assigned(self, api):
+        if not self.car or api.getbotsyncstate() not in ("vehicle", "driver", "invehicle"):
+            return False
+        seat = api.getbotvehicle()
+        return (isinstance(seat, dict) and seat.get("vehicle_id") == self.car[0]
+                and seat.get("seat_id") == 0)
+
+    def stop_return(self, api):
+        movement, self.return_move = self.return_move, None
+        if movement is not None and api.getbottargetposition() is not None:
+            api.StopMoveToCoord(movement_id=movement)
+
+    def _return_to_car(self, api, current):
+        # The shop can remove the car from the stream, and its icon is optional.
+        # Neither the door marker nor another car of the same model identifies it.
+        now = time.monotonic()
+        if self.return_since is None:
+            self.return_since = now
+        if self.return_error:
+            return self.return_error
+        if not self.parked or self.parked != self.car:
+            self.stop_return(api)
+            self.return_error = "нет подтверждённой машины при выходе"
+            return self.return_error
+        key, model = self.parked
+        if now - self.return_since >= 30:
+            self.stop_return(api)
+            self.return_error = (f"таймаут 30 с · подходов {self.walk_attempts}, "
+                                 f"посадок {self.board_attempts} · {self.return_state}")
+            return self.return_error
+        if api.getbotinterior() != 0:
+            self.stop_return(api)
+            return "жду выхода из интерьера"
+        if self.driving_assigned(api):
+            self.stop_return(api)
+            return "за рулём, жду задания на стайлинг"
+        if api.getbotsyncstate() != "onfoot":
+            return "жду пешего режима или места водителя этой машины"
+        seat = api.getbotvehicle()
+        if isinstance(seat, dict) and seat.get("vehicle_id"):
+            return "жду синхронизации занятого места"
+        if now < self.retry_at:
+            return "жду результата посадки"
+        live = api.getvehicle(key)
+        here, target = point(api.getbotposition()), position_of(live)
+        if (not target or live.get("vehicle_id") != key or live.get("model_id") != model
+                or not here or math.dist(here, target) > 40 or abs(here[2] - target[2]) > 4):
+            self.stop_return(api)
+            return "жду появления машины и координат на одном уровне"
+        if api.getbottargetposition() is not None:
+            return "жду окончания подхода"
+        self.return_move = None
+        if not current():
+            return "управление приостановлено"
+        if math.dist(here, target) > 3:
+            if now < self.next_walk:
+                return "жду обновления позиции"
+            if self.walk_attempts >= 3:
+                self.return_error = "не удалось подойти за три попытки"
+                return self.return_error
+            self.walk_attempts += 1
+            self.next_walk = now + 2.5
+            movement = api.MoveToCoord(*target, mode="walk", completion_distance=1.5,
+                                       randomization=0, stop_on_dialog=True)
+            if type(movement) is int:
+                self.return_move = movement
+            return f"подход {self.walk_attempts}/3"
+        if self.board_attempts >= 2:
+            self.return_error = "посадка не подтверждена за две попытки"
+            return self.return_error
+        # PyRakBR records the seat before switching to driver sync, normally after 3 s.
+        self.board_attempts += 1
+        self.retry_at = now + 5
+        accepted = api.setbotvehicle(key, seat_id=0)
+        result = "запрос отправлен" if accepted else "запрос отклонён"
+        return f"посадка {self.board_attempts}/2 · {result}"
+
+    def enter(self, actions, api, stage, checkpoint, icons, *, current=lambda: True):
+        if stage not in ENTER_CAR or stage != actions.stage:
+            return
+        if stage == "enter_style_car":
+            self.return_state = self._return_to_car(api, current)
+            label = f"машина ID {self.parked[0]} · " if self.parked else ""
+            message = "24/7 · " + label + self.return_state
+            if message != actions.status:
+                actions.status = message
+                return message
+            return
         if "drive" in actions.sent or api.getbottargetposition() is not None:
             return
         pos = point(api.getbotposition())
@@ -127,13 +224,7 @@ class StoryTransport:
             if (type(key) is not int or key <= 0 or not location or math.dist(pos, location) > 20
                     or abs(pos[2] - location[2]) > 3 or vehicle.get("vehicle_id") != key):
                 continue
-            if stage == "enter_style_car" and self.car is not None:
-                # On returning from the first interior the same car can have a new
-                # stream ID. Require its model and the current quest marker.
-                if (not self.car[1] or vehicle.get("model_id") != self.car[1]
-                        or not any(math.dist(location, p) <= 2.5 for p in pins)):
-                    continue
-            elif self.car is not None:
+            if self.car is not None:
                 if (key, vehicle.get("model_id")) != self.car:
                     continue
             elif stage == "enter_first":
@@ -195,4 +286,7 @@ class StoryTransport:
         current = api.getbotvehicle()
         if (self.car and isinstance(current, dict) and current.get("vehicle_id") == self.car[0]
                 and current.get("seat_id") == 0 and api.getbottargetposition() is None):
+            # setbotvehicle(0) clears the live seat immediately, before the interior event.
+            if actions.stage in ("drive_shop", "medkit_buy"):
+                self.parked = self.car
             return actions._once("leave_car", lambda: api.setbotvehicle(0), "Выход из сюжетной машины")

@@ -14,6 +14,7 @@ from story_actions import StoryActions, dialog_choice
 from story_guard import MILESTONES
 from story_interfaces import StoryMenus
 from story_kiosk import GUIDE_CLOSE_PACKET, KioskRun, PATH, START
+from story_routes import routes
 from story_transport import PARKING, StoryTransport
 
 IDS = NS(AUTH=38, PASSWORD=50, SPAWN_SELECT=50, NOTIFICATION=13, DIALOG_MENU=10,
@@ -266,6 +267,13 @@ class StorySequence(unittest.TestCase):
             api.getbotposition.return_value = pos
             if kwargs["mode"] == "vehicle":
                 api.sendchat.assert_called_once_with("/e")
+                if events[-1] == "drive_style":
+                    self.assertEqual(api.getbotvehicle(), dict(vehicle_id=17, seat_id=0))
+                    self.assertEqual(api.getbotsyncstate(), "vehicle")
+                    return 1
+                if events[-1] == "drive_fuel":
+                    events.append("on_road_to_fuel")
+                    raise End()
                 if events[-1] != "driving":
                     events.append("driving")
                     if video:
@@ -314,6 +322,9 @@ class StorySequence(unittest.TestCase):
         def board(key, seat_id=0):
             if key == 0:
                 events.append("exit")
+                api.getbotvehicle.return_value = dict(vehicle_id=0, seat_id=0)
+                api.getallvehicles.return_value = {}
+                api.getvehicle.return_value = None
                 api.getbotsyncstate.return_value = "onfoot"
                 interactions_at_exit.append(api.pickup_interact.call_count)
                 if not video and visit != "position_first":
@@ -325,9 +336,11 @@ class StorySequence(unittest.TestCase):
             api.getbotsyncstate.return_value = "vehicle"
             api.getbotvehicle.return_value = dict(vehicle_id=key, seat_id=seat_id)
             if video:
-                if key == 52:
+                if events[-1] == "second_call":
+                    self.assertEqual(key, 17)
                     events.append("reboard")
-                    raise End()
+                    api.getbotsyncstate.return_value = "onfoot"
+                    return True
                 driver_times.append(now[0])
                 callbacks["on_quest"](api, "Заведите двигатель автомобиля")
                 callbacks["on_ui"](api, 13, dict(o=1, i="Двигатель автомобиля выключен.", t=5, k=">>", s=3, b=2))
@@ -399,10 +412,46 @@ class StorySequence(unittest.TestCase):
             elif events[-1] == "outside" and api.send_call_notification_response.call_count == 2:
                 events.append("second_call")
                 callbacks["on_quest"](api, "Сесть в автомобиль")
-                car = dict(vehicle_id=52, model_id=1, x=2307.61, y=-1917.15, z=21.85)
-                api.getallvehicles.return_value = {52: car}
+                car = dict(vehicle_id=17, model_id=1, x=2307.61, y=-1917.15, z=21.85)
+                api.getallvehicles.return_value = {17: car}
                 api.getvehicle.return_value = car
-                callbacks["on_map_icon"](api, 0, (2307.62, -1917.37, 21.85), 85, 0)
+                # The original car returns to the stream without a map icon.
+            elif events[-1] == "reboard":
+                # The server may advance the task before driver sync switches locally.
+                quest(9)
+            elif events[-1] == "drive_style":
+                if api.getbotsyncstate() == "onfoot":
+                    self.assertEqual(api.getbotposition(), (2307.61, -1917.15, 21.85))
+                    api.getbotsyncstate.return_value = "vehicle"
+                elif api.getbotposition() == tuple(routes()["drive_style.vehicle"]["points"][-1]):
+                    events.append("garage")
+                    callbacks["on_ui"](api, 13, {"o":1, "t":3, "b":0, "s":-1, "i":"Прогресс сохранён"})
+            elif events[-1] == "garage" and api.session.send_json.call_args.args[0] == 13:
+                events.append("palette")
+                callbacks["on_ui"](api, 28, {"o":1, "m":200, "s":712})
+                api.getbotinterior.return_value = 1
+                callbacks["on_interior"](api, 1)
+            elif events[-1] == "palette" and api.session.send_json.call_args.args[0] == 28:
+                events.append("paint")
+                callbacks["on_ui"](api, 28, {"c":1})
+                callbacks["on_ui"](api, 65, dict(o=1, h="Дядя Слава", b="Ответить", t=2))
+            elif events[-1] == "paint":
+                self.assertEqual(api.send_call_notification_response.call_count, 2)
+                api.getbotinterior.return_value = 0
+                callbacks["on_interior"](api, 0)
+                api.getbotposition.return_value = tuple(routes()["drive_fuel.vehicle"]["points"][0])
+                events.append("outside_garage")
+            elif events[-1] == "outside_garage" and api.send_call_notification_response.call_count == 3:
+                events.append("third_call")
+                callbacks["on_ui"](api, 114, {"o":1, "t":"Дядя Слава: Алло! Блин, я же совсем забыл!", "d":2})
+            elif events[-1] == "third_call" and api.session.send_json.call_args.args[0] == 114:
+                replies = sum(c.args[0] == 114 for c in api.session.send_json.call_args_list)
+                if replies == 3:
+                    quest(10)
+                elif replies in (1, 2):
+                    text = ("Там в «Ласточке» бензина – что воробей напрыскал.",
+                            "Срочно езжай на заправку, а то встанешь посередине дороги!")[replies - 1]
+                    callbacks["on_ui"](api, 114, {"o":1, "t":"Дядя Слава: " + text, "d":2})
         if video:
             api.open_inventory.side_effect = inventory
             api.SendPickup.side_effect = counter
@@ -495,14 +544,20 @@ class StorySequence(unittest.TestCase):
                 self.assertIsNotNone(door_shown, "Вышел из машины до смены метки парковки на дверь")
                 self.assertIsNotNone(door_removed)
                 expected.extend(["exit", "medkit_buy", "counter", "purchase", "medkit_use", "exit_shop",
-                                 "exit_pickup", "outside", "second_call", "reboard"])
+                                 "exit_pickup", "outside", "second_call", "reboard", "drive_style",
+                                 "garage", "palette", "paint", "outside_garage", "third_call", "drive_fuel", "on_road_to_fuel"])
                 self.assertEqual(events, expected, str((details["story_action_status"], details["tutorial_trace"])))
                 self.assertGreaterEqual(driver_times[1] - driver_times[0], 4.53)
                 api.sendchat.assert_called_once_with("/e")
                 api.send_notification_response.assert_called_once_with(c=13, notification_type=1, notification_s=3, button=2)
                 self.assertEqual(api.send_call_notification_response.call_args_list,
-                                 [call(notification_type=2, button=1)] * 2)
-                self.assertEqual(api.session.send_json.call_args_list, [call(87, {"c": 1}, packet_name=GUIDE_CLOSE_PACKET)] * 3)
+                                 [call(notification_type=2, button=1)] * 3)
+                self.assertEqual(api.setbotvehicle.call_args_list, [call(17, seat_id=0), call(0), call(17, seat_id=0)])
+                self.assertEqual(api.session.send_json.call_args_list,
+                    [call(87, {"c": 1}, packet_name=GUIDE_CLOSE_PACKET)] * 3 + [
+                    call(13, {"b": 0, "s": -1, "t": 1}, packet_name="interface_notification_response"),
+                    call(28, {"d": "FF000000", "t": 1, "m": 0}, packet_name="interface_tutorial_paint"),
+                    ] + [call(114, {"c": 1}, packet_name="interface_npc_dialog_response")] * 3)
                 self.assertEqual(api.SendPickup.call_args_list, [call(94), call(93)])
                 self.assertEqual(reports[-4:], [(0, door), (1, (1545.65, 416.499, 1001.039)),
                                                  (1, (1547.72, 414.56, 1001.04)),
@@ -545,7 +600,6 @@ class StorySequence(unittest.TestCase):
         if road_markers:
             self.assertEqual(api.MoveToCoord.call_args.args, (2752, -2420, 21))
         else:
-            from story_routes import routes
             self.assertIn(list(api.MoveToCoord.call_args.args), routes()["drive_shop.vehicle"]["points"])
         self.assertEqual(api.send_npc_dialog_response.call_count,2)
         api.sendchat.assert_called_once_with("/e")

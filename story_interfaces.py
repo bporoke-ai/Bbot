@@ -3,6 +3,7 @@ import time
 from dataclasses import dataclass, field
 
 from story_guard import task_key
+from story_styling import TutorialGarage, line_duration
 from story_kiosk import FOOD_GUIDE_ID, GUIDE_ID, KIOSK_GUIDE_INTERFACE, close_tutorial_guide
 
 TITLES = {
@@ -26,8 +27,14 @@ class StoryPrompt:
     label: str
     values: tuple
     sent: bool = field(default=False, compare=False)
+    due: float = field(default=0, compare=False)
 
     def send(self, api):
+        if self.kind == "line":
+            return api.session.send_json(114, {"c": 1}, packet_name="interface_npc_dialog_response")
+        if self.kind.startswith("notice_") and self.values[0] == -1 and self.due:
+            return api.session.send_json(13, {"b": self.values[1], "s": -1, "t": 1},
+                                         packet_name="interface_notification_response")
         if self.kind == "guide":
             return close_tutorial_guide(api)
         if self.kind == "call":
@@ -44,6 +51,9 @@ class StoryMenus:
     def reset(self):
         self.menu = self.source = None
         self.prompts = {}
+        self.garage = TutorialGarage()
+        self.slava_answered = False
+        self.line_counts = {}
         self.rewards = []
         self.cases = []
         self.prizes = []
@@ -71,10 +81,13 @@ class StoryMenus:
         if self.prompts.get(key) != prompt:
             self.prompts[key] = prompt
 
-    def next_prompt(self):
-        for name in ("guide", "call", "notice_2", "notice_1", "notice_0"):
+    def next_prompt(self, interior=None):
+        for name in ("guide", "call", "line", "notice_2", "notice_1", "notice_0"):
             prompt = self.prompts.get(name)
-            if prompt and not prompt.sent:
+            if prompt and not prompt.sent and time.monotonic() >= prompt.due:
+                if name == "call" and self.garage.arrived:
+                    if not self.garage.closed or self.garage.failed or interior != 0:
+                        continue
                 return prompt
         return None
 
@@ -100,7 +113,13 @@ class StoryMenus:
                   and data.get("k") == ">>" and text == "двигатель автомобиля выключен")
         info = data.get("t") == 3 and not data.get("k") and text in STORY_NOTICES
         if type(source) is int and (engine or info):
-            self._show(key, "Закрытие подсказки · " + text, source, button)
+            if self.stage == "drive_style" and info and source == -1 and button == 0:
+                goal = text == "цель изменена"
+                self._show(key, "Закрытие подсказки · " + text, source, int(goal))
+                if not self.prompts[key].due:
+                    self.prompts[key].due = time.monotonic() + (3 if goal else 3.5)
+            else:
+                self._show(key, "Закрытие подсказки · " + text, source, button)
         else:
             self.prompts.pop(key, None)
 
@@ -127,19 +146,56 @@ class StoryMenus:
         elif interface == getattr(ids, "CALL_NOTIFICATION", None):
             if not (opening or closed):
                 return
-            caller = CALLERS.get(task_key(data.get("h")))
+            header = task_key(data.get("h"))
+            caller = CALLERS.get(header)
             text = task_key(data.get("s")).replace("звонок от ", "звонок ")
             if (opening and self.stage != "kiosk" and caller and task_key(data.get("b")) == "ответить"
-                    and any(s in text for s in caller[1])
-                    and type(data.get("t")) is int and data["t"] >= 0):
-                self._show("call", "Ответ на звонок " + caller[0], data["t"])
+                    and (any(s in text for s in caller[1]) or
+                         (not text and header == "дядя слава"
+                          and self.stage in ("drive_shop", "exit_shop", "drive_style")))
+                    and type(data.get("t")) is int and 0 <= data["t"] <= 255):
+                if self.garage.arrived and (not self.garage.closed or self.garage.failed
+                                            or header != "дядя слава" or self.slava_answered):
+                    return
+                self._show("call", "Ответ на звонок " + caller[0], data["t"], header)
+                if self.garage.closed and not self.prompts["call"].due:
+                    self.prompts["call"].due = time.monotonic() + 1
             else:
                 self.prompts.pop("call", None)
+        elif interface == getattr(ids, "DIALOG_NPC", None):
+            if closed:
+                self.prompts.pop("line", None)
+            elif opening:
+                stage = "after_paint" if self.garage.closed else self.stage
+                index = self.line_counts.get(stage, 0)
+                duration = line_duration(stage, index, data)
+                if duration and (stage == "drive_style" or self.slava_answered):
+                    self._show("line", "Завершение реплики Славы", stage, index)
+                    if not self.prompts["line"].due:
+                        self.prompts["line"].due = time.monotonic() + duration
+                elif not duration:
+                    self.prompts.pop("line", None)
         elif interface == getattr(ids, "NOTIFICATION", None):
             self._notice(data, closed)
 
+    def sent_prompt(self, prompt):
+        if self.prompts.get(prompt.kind) is not prompt:
+            return
+        if prompt.kind == "call" and prompt.values[1] == "дядя слава":
+            self.slava_answered = True
+        elif prompt.kind == "line":
+            stage, index = prompt.values
+            self.line_counts[stage] = index + 1
+
     def receive(self, interface, data, ids):
         closed = data.get("c") == 1 and data.get("o") != 1
+        if self.stage == "drive_style" and interface == 28:
+            if self.garage.arrived and not self.garage.closed:
+                self.slava_answered = False
+                self.prompts.pop("call", None)
+                self.prompts.pop("line", None)
+            self.garage.palette(data, time.monotonic())
+            return
         self._receive_prompt(interface, data, ids, closed)
         if interface == ids.INVENTORY:
             if closed or data.get("t") in (16, 34):

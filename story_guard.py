@@ -47,6 +47,13 @@ class StoryGuard:
                 self.unmapped = key
             return
         self.optional_stage = None
+        anchor = MILESTONES[self.index]["id"]
+        if anchor in {"medkit_use", "exit_shop"} and key in {"выйти из магазина 24/7", "выйти из магазина '24/7'"}:
+            key = "выйти из магазина"
+        if anchor in {"exit_shop", "drive_style"} and key.replace("–", "-").replace("—", "-") in {
+                "отправиться в стайлинг центр", "отправиться в стайлинг-центр",
+                "отправьтесь в стайлинг центр", "отправьтесь в стайлинг-центр"}:
+            key = "отправиться в стайлинг-центр"
         for stage, (anchors, texts) in OPTIONAL_TASKS.items():
             if MILESTONES[self.index]["id"] in anchors and any(key == task_key(text) for text in texts):
                 self.optional_stage = stage
