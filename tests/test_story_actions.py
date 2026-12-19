@@ -1,10 +1,12 @@
 import unittest
+from unittest.mock import patch
 from story_actions import StoryActions, RouteRunner, dialog_choice, foreman_answer
 
 def dialog(title, text, b1="Купить", b2="", style=2):
     return {"dialog_id":1, "dialog_title":title, "dialog_info":text,
             "dialog_button1":b1, "dialog_button2":b2, "dialog_style":style}
 class API:
+    INVENTORY_ITEM_ACTIONS = {19: "use_item"}
     def __init__(self):
         self.calls=[]
         self.dialog=None
@@ -61,7 +63,10 @@ class ActionsTests(unittest.TestCase):
         a.tick_inventory(api,"medkit_use",[{"id":123,"slot":4}],True)
         self.assertEqual(api.calls,[("inventory",)])
         a=StoryActions({"medkit":{"id":123,"id_key":"id","slot_key":"slot"}})
-        a.tick_inventory(api,"medkit_use",[{"id":123,"slot":4}],True)
+        items = [{"id":123,"slot":4}]
+        with patch("time.monotonic", return_value=0) as clock:
+            for clock.return_value in (0, 2, 4):
+                a.tick_inventory(api, "medkit_use", items, True)
         self.assertEqual(api.calls[-1],("use",(123,19),{"position":4}))
     def test_cases_never_purchase_when_not_owned(self):
         api=API(); a=StoryActions({"tutorial_case_id":42})

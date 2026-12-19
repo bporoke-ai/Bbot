@@ -1,8 +1,10 @@
 import unittest
+from unittest.mock import patch
 from story_actions import StoryActions, fuel_quote, named_inventory_item, dialog_choice
 from story_guard import StoryGuard, MILESTONES
 
 class API:
+    INVENTORY_ITEM_ACTIONS = {19: "use_item"}
     def __init__(self): self.calls = []
     def open_inventory(self): self.calls.append(("open",)); return True
     def inventory_action(self, item, action, position):
@@ -15,8 +17,9 @@ class ExtraActionsTests(unittest.TestCase):
     def test_medkit_from_named_record(self):
         api=API(); a=StoryActions()
         items=[{"name":"Аптечка","ga":123,"s":4}]
-        a.tick_inventory(api,"medkit_use",items,True)
-        a.tick_inventory(api,"medkit_use",items,True)
+        with patch("time.monotonic", return_value=0) as clock:
+            for clock.return_value in (0, 2, 4, 5):
+                a.tick_inventory(api, "medkit_use", items, True)
         self.assertEqual(api.calls,[("item",123,19,4)])
     def test_ambiguous_or_conflicting_item(self):
         item={"name":"Аптечка","ga":123,"s":4}

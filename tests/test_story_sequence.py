@@ -196,7 +196,26 @@ class StorySequence(unittest.TestCase):
                 tick()
                 chat.assert_called_once_with("/inv")
             menus.receive(33, dict(o=1, i=0, it=[58, 1, 0, 0, 0, 22, 1, 7, 0, 0]), InterfaceID)
-            tick()
+            with patch("time.monotonic", return_value=0) as clock:
+                tick()
+                self.assertIn("удерживаю слот 7", actions.status)
+                self.assertEqual(actions.medkit_press.menu, {})
+                clock.return_value = 1.99
+                tick()
+                self.assertEqual(actions.medkit_press.menu, {})
+                clock.return_value = 2
+                tick()
+                self.assertIn("«Использовать»", actions.status)
+                self.assertEqual(actions.medkit_press.menu, {"Использовать": 19, "Удалить": 18})
+                clock.return_value = 3.99
+                tick()
+                session.send_json.assert_not_called()
+                self.assertIsNone(actions.medkit)
+                clock.return_value = 4
+                tick()
+                self.assertIsNone(actions.medkit_press)
+                self.assertIsNotNone(actions.medkit)
+                self.assertFalse(actions.medkit.notice)
             menus.receive(33, dict(t=19), InterfaceID)
             menus.receive(33, dict(c=1), InterfaceID)
             tick()
@@ -264,6 +283,9 @@ class StorySequence(unittest.TestCase):
     def test_worker_video_from_parking_through_both_calls_and_medkit(self):
         self.replay_opening(missing_close=False, road_markers=False, visit="video")
 
+    def test_worker_restarts_medkit_hold_after_movement_during_menu(self):
+        self.replay_opening(missing_close=False, road_markers=False, visit="interrupted")
+
     def test_worker_closes_both_kiosk_and_car_guides_reliably(self):
         self.replay_opening(missing_close=False, car_guide=True)
 
@@ -278,19 +300,21 @@ class StorySequence(unittest.TestCase):
 
     def replay_opening(self, *, missing_close, client_only=False, acknowledged=False, car_guide=False, road_markers=True, visit=None):
         events, callbacks, presses = [], {}, []
-        video = visit == "video"
+        video = visit in ("video", "interrupted")
+        extra_wait = 8 if visit == "interrupted" else 4 if video else 0
         door = (2310.35, -1911.83, 22.01) if visit == "position_first" else (2310.50, -1911.68, 22.01)
         parking = (2307.18, -1918.46, 21.0)
         parked_at = door_shown = door_removed = None
         phone = dict(o=1, h="Дядя Слава", b="Ответить", t=2,
                      s="Нажмите 'Ответить' для ответа на звонок дяди Славы.")
-        driver_times, medkit_times = [], []
+        driver_times, medkit_times, inventory_times = [], [], []
         def register(event, **kw):
             def bind(fn):
                 callbacks[fn.__name__] = fn
                 return fn
             return bind
         api = Mock()
+        api.INVENTORY_ITEM_ACTIONS = {18: "delete_item", 19: "use_item"}
         diagnostics = rakbot.TutorialTransportDiagnostics()
         api.session.players.bot.frozen = False
         api.session.connected = True
@@ -425,6 +449,7 @@ class StorySequence(unittest.TestCase):
             callbacks["on_ui"](api, 87, {"o": 1, "id": 22})
             return True
         def inventory():
+            inventory_times.append(now[0])
             api.getbothealth.return_value = 50
             items = [58, 1, 0, 0, 0, 22, 1, 1, 0, 0]
             callbacks["on_inventory"](api, items, 0)
@@ -464,6 +489,9 @@ class StorySequence(unittest.TestCase):
                 quest(8)
                 callbacks["on_ui"](api, 13, dict(o=1, t=3,
                     i="Вы использовали аптечку. Здоровье пополнено на 60 единиц."))
+            elif events[-1] == "medkit_use" and visit == "interrupted" and inventory_times:
+                elapsed = now[0] - inventory_times[0]
+                api.getbottargetposition.return_value = api.getbotposition() if 3 <= elapsed < 4 else None
             elif events[-1] == "exit_pickup":
                 events.append("outside")
                 api.getbotposition.return_value = (2307.36, -1912.12, 21.85)
@@ -571,7 +599,7 @@ class StorySequence(unittest.TestCase):
             if visit and api.sendchat.call_count > 1:
                 events.append("counter")
                 raise End()
-            if now[0] > (195 if visit else 135):
+            if now[0] > (195 if visit else 135) + extra_wait:
                 raise End()
         class Offline:
             def __init__(self,*args,**kwargs):
@@ -630,6 +658,15 @@ class StorySequence(unittest.TestCase):
                 api.open_inventory.assert_called_once_with()
                 api.send_json.assert_not_called()
                 api.inventory_action.assert_called_once_with(22, 19, position=1, old_position=1)
+                trace = details["tutorial_trace"]
+                hold = next(i for i, line in enumerate(trace) if "удерживаю слот 1" in line)
+                menu = next(i for i, line in enumerate(trace) if "«Использовать»" in line)
+                use = next(i for i, line in enumerate(trace) if "Использование · аптечка" in line)
+                self.assertLess(hold, menu)
+                self.assertLess(menu, use)
+                self.assertEqual(sum("удерживаю слот 1" in line for line in trace),
+                                 2 if visit == "interrupted" else 1)
+                self.assertGreaterEqual(medkit_times[0] - inventory_times[0], extra_wait)
                 self.assertGreaterEqual(medkit_times[1] - medkit_times[0], 6)
                 self.assertIn("HP 50 → 100", details["story_medkit"])
                 self.assertIn("игра подтвердила", details["story_medkit"])

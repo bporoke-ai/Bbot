@@ -22,6 +22,9 @@ SHOP_TITLE = "магазин 24/7"
 MEDKIT_ID = 22
 MEDKIT_PRICE = 300
 REPAIR_MAX_PRICE = 790
+USE_ITEM = 19
+MEDKIT_HOLD = 2.0
+MEDKIT_MENU_WAIT = 2.0
 MEDKIT_ANIMATION = 6.0
 INVENTORY_WAIT = 10.0
 STAGE_STATUS = {
@@ -112,6 +115,51 @@ def read_health(api):
     except (AttributeError, TypeError, ValueError, RuntimeError, OSError):
         return None
     return hp if type(hp) in (int, float) and 0 <= hp <= 100 else None
+
+
+class MedkitPress:
+    """Headless client's long press, bound to one personal inventory snapshot.
+
+    PyRakBR exposes item actions, not touch events or a popup notification.
+    Only selecting a menu entry sends an action to the game.
+    """
+    # Only include known context actions with matching PyRakBR names and IDs.
+    # This client does not provide an exchange entry for individual items.
+    entries = ((USE_ITEM, "use_item", "Использовать"), (18, "delete_item", "Удалить"))
+
+    def __init__(self, items, match):
+        self.items = items
+        self.match = match
+        self.started = time.monotonic()
+        self.menu = {}
+        self.menu_opened = None
+        self.status = f"Аптечка · удерживаю слот {match[1]}"
+
+    @classmethod
+    def options(cls, api):
+        actions = getattr(api, "INVENTORY_ITEM_ACTIONS", None)
+        if not isinstance(actions, dict):
+            return {}
+        return {label: code for code, name, label in cls.entries if actions.get(code) == name}
+
+    def select_use(self, api):
+        now = time.monotonic()
+        if now - self.started < MEDKIT_HOLD:
+            return None
+        options = self.options(api)
+        if "Использовать" not in options:
+            self.menu = {}
+            self.menu_opened = None
+            self.status = "Аптечка · в меню Bbot недоступно «Использовать»"
+            return None
+        if options != self.menu:
+            self.menu = options
+            self.menu_opened = now
+            labels = " / ".join(f"«{label}»" for label in options)
+            self.status = f"Аптечка · меню Bbot для слота {self.match[1]} · {labels}"
+            return None
+        if now - self.menu_opened >= MEDKIT_MENU_WAIT:
+            return self.menu["Использовать"]
 
 
 class MedkitUse:
@@ -336,6 +384,7 @@ class StoryActions:
         self.case_requested = False
         self.case_collected = False
         self.inventory_requested_at = None
+        self.medkit_press = None
         self.medkit = None
         self.disconnected = False
 
@@ -356,6 +405,7 @@ class StoryActions:
 
     def enter(self, stage):
         if self.stage != stage:
+            self.cancel_medkit_press()
             self.stage = stage
             self.sent = self.sent_by_stage.setdefault(stage, set())
             self.route = None
@@ -366,6 +416,13 @@ class StoryActions:
 
     def disconnect(self):
         self.disconnected = True
+        self.cancel_medkit_press()
+
+    def cancel_medkit_press(self):
+        press = self.medkit_press
+        self.medkit_press = None
+        if press and self.status == press.status:
+            self.status = "Аптечка · выбор отменён"
 
     def _once(self, key, action, label, *, dialog_hint=False):
         if key in self.sent:
@@ -491,6 +548,7 @@ class StoryActions:
 
     def tick_inventory(self, api, stage, items, inventory_open, *, current=None):
         if self.disconnected or stage not in ITEM_TASKS:
+            self.cancel_medkit_press()
             return None
         self.enter(stage)
         config_key, name = ITEM_TASKS[stage]
@@ -500,6 +558,7 @@ class StoryActions:
                 self.status = self.medkit.describe()
             return None
         if not inventory_open:
+            self.cancel_medkit_press()
             if "inventory_open" in self.sent:
                 if (self.inventory_requested_at is not None
                         and time.monotonic() - self.inventory_requested_at >= INVENTORY_WAIT):
@@ -515,24 +574,50 @@ class StoryActions:
                 return result
             return self._once("inventory_open", open_once, "Открытие инвентаря")
         if items is None:
+            self.cancel_medkit_press()
             self.status = "Инвентарь · жду актуальный список своих предметов"
             return None
-        match = named_inventory_item(items, name, self.config.get(config_key))
+        config = self.config.get(config_key)
+        match = named_inventory_item(items, name, config)
         if match is None:
+            self.cancel_medkit_press()
             self.status = "Нет однозначной записи предмета · " + name
             return None
         item_id, slot = match
         medkit = stage == "medkit_use"
+        action = USE_ITEM
+        if medkit:
+            if current and not current():
+                self.cancel_medkit_press()
+                return None
+            press = self.medkit_press
+            # StoryMenus creates a new list on each full inventory open, even
+            # when the same item is still in the same slot after a reopen.
+            if press is None or press.items is not items or press.match != match:
+                self.medkit_press = MedkitPress(items, match)
+                self.status = self.medkit_press.status
+                return self.status
+            action = press.select_use(api)
+            if action is None:
+                changed = self.status != press.status
+                self.status = press.status
+                return self.status if changed else None
         before = read_health(api) if medkit else None
         # API reads can dispatch callbacks, including closes and inventory moves.
-        if self.disconnected or (current and not current()):
+        if (current and not current()) or self.disconnected or self.stage != stage:
+            self.cancel_medkit_press()
             return None
+        if medkit and (self.medkit_press is not press or press.options(api) != press.menu
+                       or named_inventory_item(items, name, config) != match):
+            self.cancel_medkit_press()
+            return None
+        self.medkit_press = None
 
         def use_once():
             args = {"position": slot}
             if medkit and type(items[0]) is int:
                 args["old_position"] = slot
-            result = api.inventory_action(item_id, 19, **args)
+            result = api.inventory_action(item_id, action, **args)
             if medkit and result is not False:
                 self.medkit = MedkitUse(slot, before)
             return result

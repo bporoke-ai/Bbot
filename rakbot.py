@@ -1936,6 +1936,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             story_actions.gps.stop(bot.api)
                     except Exception as exc:
                         story_actions.status = "GPS: ошибка остановки " + type(exc).__name__
+                medkit_ticked = False
                 if (story_mode and not modal and not story_disconnected and story_started and world_seen
                         and story_guard.allowed and auth_state in ("authenticated", "submitted")
                         and not manual and not manual_control_pending() and tutorial_walk_state != "manual_stage"
@@ -2055,6 +2056,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                         and not (action_stage == "medkit_use" and menus.medkit_notice)
                                         and menus.inventory is action_inventory and menus.inventory_open == inventory_open
                                         and not (tutorial_npc or npc_keys or menus.next_prompt()))
+                                    medkit_ticked = action_stage == "medkit_use"
                             elif action_stage in BUY_TASKS:
                                 action_note = story_actions.tick_shop(action_api, action_stage, action_labels,
                                     action_api.getbotposition(), action_frozen is False and action_api.getbotsyncstate() == "onfoot")
@@ -2100,6 +2102,10 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                 tutorial_trace.append(action_note)
                     except Exception as exc:
                         story_actions.status = "Ошибка действия: " + type(exc).__name__
+                # A dialog, manual control or movement interrupts a long press.
+                # Never count time spent outside the inventory handler.
+                if story_mode and not medkit_ticked:
+                    story_actions.cancel_medkit_press()
                 execute_control(bot.api, auth_state)
                 press_on_arrival(bot.api, auth_state)
                 if walker is not None and auth_state in ("authenticated", "submitted"):
