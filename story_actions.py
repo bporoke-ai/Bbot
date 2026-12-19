@@ -21,6 +21,9 @@ DRIVE_TASKS = {"drive_shop", "drive_style", "drive_fuel", "leave_fuel",
 SHOP_TITLE = "магазин 24/7"
 MEDKIT_ID = 22
 MEDKIT_PRICE = 300
+REPAIR_MAX_PRICE = 790
+MEDKIT_ANIMATION = 6.0
+INVENTORY_WAIT = 10.0
 STAGE_STATUS = {
     "approach": "Ищу Дядю Славу на спавне",
     "kiosk": "Ищу киоск рядом со спавном",
@@ -66,42 +69,97 @@ def packed_medkit(items):
 def named_inventory_item(items, name, cfg):
     """Use only a unique server-provided name and explicit id/slot fields,
     or an independently verified item mapping. No icon/slot guessing."""
-    if not isinstance(items, list):
+    if not isinstance(items, list) or not items:
         return None
-    if name == "аптечка" and items and not isinstance(items[0], dict):
+    if name == "аптечка" and not isinstance(items[0], dict):
         return packed_medkit(items)
-    if isinstance(cfg, dict) and type(cfg.get("id")) is int:
+    mapped = isinstance(cfg, dict) and type(cfg.get("id")) is int
+    id_keys = ("ga", "item_id", "id")
+    slot_keys = ("s", "position", "slot")
+    if mapped:
         id_key, slot_key = cfg.get("id_key"), cfg.get("slot_key")
-        if not isinstance(id_key, str) or not isinstance(slot_key, str):
+        if not isinstance(id_key, str) or not isinstance(slot_key, str) or id_key == slot_key:
             return None
-        candidates = [(i.get(id_key), i.get(slot_key)) for i in items
-                      if isinstance(i, dict) and i.get(id_key) == cfg["id"]
-                      and type(i.get(id_key)) is int]
-    else:
-        # The engine returns raw item records. These semantic fields are
-        # accepted only if actually present; not assumed to be the live schema.
-        candidates = []
-        for i in items:
-            if not isinstance(i, dict):
-                continue
-            names = [re.sub(r"\s*\([1-9]\d*\s*ед\.?\)$", "", clean(i[k]))
-                     for k in ("name", "title", "item_name", "n") if isinstance(i.get(k), str)]
-            if not names or any(n != name for n in names):
-                continue
-            ids = [i[k] for k in ("ga", "item_id", "id") if k in i]
-            slots = [i[k] for k in ("s", "position", "slot") if k in i]
-            if (ids and slots and all(type(x) is int and x == ids[0] for x in ids)
-                    and all(type(x) is int and x == slots[0] for x in slots)):
-                candidates.append((ids[0], slots[0]))
-    if len(candidates) != 1:
+        id_keys, slot_keys = (id_key,), (slot_key,)
+    match, occupied = None, set()
+    for row in items:
+        if not isinstance(row, dict):
+            return None
+        slots = [row[k] for k in slot_keys if k in row]
+        if slots:
+            if (any(type(x) is not int or x < 0 or x != slots[0] for x in slots)
+                    or slots[0] in occupied):
+                return None
+            occupied.add(slots[0])
+        ids = [row[k] for k in id_keys if k in row]
+        names = [re.sub(r"\s*\(\s*[1-9]\d*\s*ед\.?\s*\)$", "", clean(row[k]))
+                 for k in ("name", "title", "item_name", "n") if isinstance(row.get(k), str)]
+        candidate = cfg["id"] in ids if mapped else name in names
+        if not candidate:
+            continue
+        if (match is not None or not ids or not slots or any(n != name for n in names)
+                or any(type(x) is not int or x <= 0 or x != ids[0] for x in ids)
+                or any(type(row[k]) is not int or row[k] <= 0 for k in ("count", "quantity", "qty") if k in row)):
+            return None
+        match = ids[0], slots[0]
+    return match
+
+
+def read_health(api):
+    """HP is optional telemetry. A missing reading must not trigger another use."""
+    try:
+        hp = api.getbothealth()
+    except (AttributeError, TypeError, ValueError, RuntimeError, OSError):
         return None
-    item_id, slot = candidates[0]
-    return (item_id, slot) if type(item_id) is int and item_id > 0 and type(slot) is int and slot >= 0 else None
+    return hp if type(hp) in (int, float) and 0 <= hp <= 100 else None
+
+
+class MedkitUse:
+    """Track the request separately from the game's notice, HP and quest update."""
+    def __init__(self, slot, before):
+        self.slot = slot
+        self.before = before
+        self.after = None
+        self.requested_at = time.monotonic()
+        self.confirmed_at = None
+        self.notice = False
+        self.advanced = False
+
+    def observe(self, api, stage, notice):
+        if stage not in ("medkit_use", "exit_shop"):
+            return None
+        now = time.monotonic()
+        self.notice = self.notice or notice
+        self.advanced = self.advanced or stage == "exit_shop"
+        if self.confirmed_at is None and (self.notice or self.advanced):
+            self.confirmed_at = now
+        if self.confirmed_at is None or now - self.confirmed_at < MEDKIT_ANIMATION:
+            hp = read_health(api)
+            if hp is not None:
+                self.after = hp
+            if self.advanced:
+                return "Аптечка · жду окончания анимации лечения"
+
+    def describe(self):
+        result = [f"Аптечка · слот {self.slot}"]
+        if self.notice:
+            result.append("игра подтвердила применение")
+        if self.advanced:
+            result.append("получено задание на выход")
+        elif time.monotonic() - self.requested_at >= INVENTORY_WAIT:
+            result.append("задание не сменилось, повтор отключён")
+        else:
+            result.append("жду смены задания")
+        if self.before is not None and self.after is not None:
+            result.append(f"HP {self.before:g} → {self.after:g}")
+        return " · ".join(result)
 
 
 def fuel_quote(menu, max_cost):
     """Normalized quote from a verified fuel-menu adapter, never video constants."""
-    if not isinstance(menu, dict) or menu.get("currency") != "RUB_GAME":
+    if (not isinstance(menu, dict) or menu.get("currency") != "RUB_GAME"
+            or any(menu.get(k) for k in ("premium", "donate", "disabled"))
+            or not menu.get("available", True) or not menu.get("enabled", True)):
         return None
     grade = menu.get("recommended")
     liters = menu.get("liters")
@@ -163,15 +221,19 @@ def dialog_choice(stage, dialog, food_max_cost=100):
                 if not line.startswith(product + " "):
                     continue
                 price = PRICE.fullmatch(line[len(product):].strip())
-                if stage == "medkit_buy" and (not price or int(price[1]) != MEDKIT_PRICE):
+                if not price:
                     return None
-                if price and int(price[1]) > 0:
-                    matches.append(i)
+                cost = int(price[1])
+                if (stage == "medkit_buy" and cost != MEDKIT_PRICE
+                        or stage == "repair_buy" and not 0 < cost <= REPAIR_MAX_PRICE):
+                    return None
+                matches.append(i)
         if len(matches) == 1:
             return {"r":1,"l":matches[0]}
     if style == 0 and stage == "canister" and title == "покупка канистры":
-        if (first == "да" and second == "нет" and "канистра" in clean(body) and "купить" in clean(body)
-                and re.search(r"\b500\s*(?:руб(?:лей)?\b|₽)", clean(body))):
+        if (first == "да" and second == "нет" and re.fullmatch(
+                r"канистра на этой заправке стоит 500\s*(?:руб(?:лей)?|₽)\.? вы хотите купить ее\??",
+                clean(body))):
             return {"r":1,"i":""}
     if style == 0 and stage == "uniform" and title == "работа шахтера":
         if first == "да" and second == "нет" and "устроиться" in clean(body) and "шахтер" in clean(body):
@@ -273,8 +335,8 @@ class StoryActions:
         self.kiosk_delivered = None
         self.case_requested = False
         self.case_collected = False
-        self.inspected_inventory = None
-        self.reopen_inventory_at = None
+        self.inventory_requested_at = None
+        self.medkit = None
         self.disconnected = False
 
     @classmethod
@@ -297,7 +359,7 @@ class StoryActions:
             self.stage = stage
             self.sent = self.sent_by_stage.setdefault(stage, set())
             self.route = None
-            self.inspected_inventory = self.reopen_inventory_at = None
+            self.inventory_requested_at = None
             self.status = STAGE_STATUS.get(stage, "Жду метку задания")
             if stage in ("approach", "return_first") and self.order_file is not None:
                 self.order_file.unlink(missing_ok=True)
@@ -427,43 +489,54 @@ class StoryActions:
         if self._shop_position(api, (x, y, position[2]), 1.5):
             return self._once("shop", lambda: api.sendchat("/buy"), "Открытие магазина 24/7")
 
-    def tick_inventory(self, api, stage, items, inventory_open):
+    def tick_inventory(self, api, stage, items, inventory_open, *, current=None):
         if self.disconnected or stage not in ITEM_TASKS:
             return None
         self.enter(stage)
         config_key, name = ITEM_TASKS[stage]
-        if "use_" + config_key in self.sent:
+        key = "use_" + config_key
+        if key in self.sent:
+            if stage == "medkit_use" and self.medkit is not None:
+                self.status = self.medkit.describe()
             return None
-        if stage == "medkit_use" and "inventory_inspect" in self.sent:
-            if self.reopen_inventory_at is None:
-                return None
-            if "inventory_reopen" not in self.sent:
-                if time.monotonic() < self.reopen_inventory_at:
-                    return None
-                self.inspected_inventory = items
-                return self._once("inventory_reopen", api.open_inventory, "Повторное открытие инвентаря")
-            if not inventory_open or items is self.inspected_inventory:
-                return None  # Never use the slot from the first window.
         if not inventory_open:
-            return self._once("inventory_open", api.open_inventory, "Открытие инвентаря")
+            if "inventory_open" in self.sent:
+                if (self.inventory_requested_at is not None
+                        and time.monotonic() - self.inventory_requested_at >= INVENTORY_WAIT):
+                    self.status = "Инвентарь · нет свежего списка предметов, повтор отключён"
+                return None
+            if current and not current():
+                return None
+
+            def open_once():
+                result = api.open_inventory()
+                if result is not False:
+                    self.inventory_requested_at = time.monotonic()
+                return result
+            return self._once("inventory_open", open_once, "Открытие инвентаря")
+        if items is None:
+            self.status = "Инвентарь · жду актуальный список своих предметов"
+            return None
         match = named_inventory_item(items, name, self.config.get(config_key))
         if match is None:
-            self.status = "Нет однозначной записи предмета: " + name
+            self.status = "Нет однозначной записи предмета · " + name
             return None
         item_id, slot = match
-        if stage == "medkit_use" and type(items[0]) is int:
-            # 1000164315, 00:38–00:47: inspect, close, open again and use.
-            if "inventory_open" in self.sent and "inventory_inspect" not in self.sent:
-                def inspect():
-                    if api.send_json(33, {"t": 16}) is False:
-                        return False
-                    self.reopen_inventory_at = time.monotonic() + 2.28
-                    return True
-                return self._once("inventory_inspect", inspect, "Осмотр аптечки и закрытие инвентаря")
-            return self._once("use_medkit", lambda: api.inventory_action(
-                item_id, 19, position=slot, old_position=slot), "Использование аптечки")
-        return self._once("use_" + config_key, lambda: api.inventory_action(item_id, 19, position=slot),
-                          "Использование: " + name)
+        medkit = stage == "medkit_use"
+        before = read_health(api) if medkit else None
+        # API reads can dispatch callbacks, including closes and inventory moves.
+        if self.disconnected or (current and not current()):
+            return None
+
+        def use_once():
+            args = {"position": slot}
+            if medkit and type(items[0]) is int:
+                args["old_position"] = slot
+            result = api.inventory_action(item_id, 19, **args)
+            if medkit and result is not False:
+                self.medkit = MedkitUse(slot, before)
+            return result
+        return self._once(key, use_once, f"Использование · {name}, слот {slot}")
 
     def tick_food(self, api, stage, menu):
         if self.disconnected or stage != "kiosk" or not isinstance(menu, list):

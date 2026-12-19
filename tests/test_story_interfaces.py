@@ -652,6 +652,28 @@ class OtherMenus(unittest.TestCase):
         self.menus.enter("refuel")
         self.assertIsNone(self.menus.menu)
 
+    def test_fuel_menu_before_task_preserved_until_close_or_replacement(self):
+        offer = dict(title="Заправка", open=True, currency="RUB_GAME", recommended=95,
+                     selected=95, liters=112, unit_price=25, total=2800, pay=dict(textdraw_id=30))
+        for update in ({"c": 1}, {"menu": {"open": False}}, {"menu": {"open": True, "title": "АЗС"}},
+                       {"liters": 111}, {"premium": True}, {"currency": "BC"}, {"menu": None}):
+            self.feed("drive_fuel", {"menu": offer})
+            self.feed("drive_fuel", update)
+            self.menus.enter("refuel")
+            menu = self.menus.menu
+            controls = self.menus.controls(self.api, menu, self.buttons)
+            self.actions.tick_fuel(controls, "refuel", menu, True)
+            self.api.sendClickTextdraw.assert_not_called()
+        old = self.feed("drive_fuel", {"menu": offer})
+        self.actions.tick_fuel(old, "drive_fuel", self.menus.menu, True)
+        self.menus.enter("refuel")
+        self.assertFalse(old.current())
+        self.api.sendClickTextdraw.assert_not_called()
+        controls = self.menus.controls(self.api, self.menus.menu, self.buttons)
+        for _ in range(2):
+            self.actions.tick_fuel(controls, "refuel", self.menus.menu, True)
+        self.api.sendClickTextdraw.assert_called_once_with(30)
+
     def test_mine_progress_and_one_live_click_per_round(self):
         d = dialog("Работа шахтера", "Вы хотите устроиться на работу шахтера?", "Да", 0)
         d["dialog_button2"] = "Нет"

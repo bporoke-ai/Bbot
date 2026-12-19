@@ -81,6 +81,8 @@ def format_story_log(number, info, details, alive, compact=False):
                      + clean(action, 65 if compact else 250))
     if not compact:
         lines.extend(location_lines(details, p.get("stage_id")))
+        if details.get("story_medkit") and details["story_medkit"] != action:
+            lines.append(clean(details["story_medkit"], 190))
         if p.get("stage_id") == "kiosk":
             if details.get("story_kiosk"):
                 lines.append(clean(details["story_kiosk"], 190))

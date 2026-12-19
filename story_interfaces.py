@@ -3,12 +3,13 @@ import time
 from dataclasses import dataclass, field
 
 from story_guard import task_key
-from story_styling import TutorialGarage, line_duration
+from story_styling import LINES, TutorialGarage, line_duration
 from story_kiosk import FOOD_GUIDE_ID, GUIDE_ID, KIOSK_GUIDE_INTERFACE, close_tutorial_guide
 
+FUEL_STAGES = {"drive_fuel", "refuel"}
 TITLES = {
     "drive_style": {"стайлинг центр", "стайлинг-центр"},
-    "refuel": {"заправка", "азс"},
+    **{stage: {"заправка", "азс"} for stage in FUEL_STAGES},
     "uniform": {"раскопка руды"},
 }
 
@@ -17,8 +18,8 @@ CALLERS = {
     "дядя михалыч": ("Дяди Михалыча", ("звонок дяди михалыча", "звонок михалыча")),
     "михалыч": ("Михалыча", ("звонок дяди михалыча", "звонок михалыча")),
 }
-STORY_NOTICES = {"цель изменена", "прогресс сохранен",
-                  "вы использовали аптечку. здоровье пополнено на 60 единиц"}
+MEDKIT_NOTICE = "вы использовали аптечку. здоровье пополнено на 60 единиц"
+STORY_NOTICES = {"цель изменена", "прогресс сохранен", MEDKIT_NOTICE}
 
 
 @dataclass
@@ -46,6 +47,7 @@ class StoryPrompt:
 class StoryMenus:
     def __init__(self):
         self.stage = None
+        self.inventory_open = False
         self.reset()
 
     def reset(self):
@@ -58,14 +60,22 @@ class StoryMenus:
         self.cases = []
         self.prizes = []
         self.inventory = None
+        self.medkit_notice = False
 
     def enter(self, stage):
         if self.stage != stage:
             # The car guide is sent just BEFORE the task changes from parking
             # to boarding. The medkit guide arrives while still on medkit_buy.
             guide = self.prompts.get("guide")
+            healed = self.stage == "medkit_use" and stage == "exit_shop" and self.medkit_notice
+            # The fuel GUI and the quest caption can arrive in either order.
+            fuel = self.menu if self.stage == "drive_fuel" and stage == "refuel" else None
+            source = self.source
             self.reset()
             self.stage = stage
+            self.medkit_notice = healed
+            if fuel is not None:
+                self.menu, self.source = dict(fuel), source
             if stage and guide is not None and not guide.sent:
                 self.prompts["guide"] = guide
 
@@ -95,6 +105,11 @@ class StoryMenus:
         # Several banners can coexist. Acknowledge only the known FTUE text,
         # never the affirmative button on a purchase or skip-quest offer.
         button, source = data.get("b"), data.get("s")
+        text = task_key(data.get("i")).rstrip(".")
+        if (self.stage in ("medkit_use", "exit_shop") and data.get("o") == 1
+                and not data.get("c") and data.get("t") == 3 and not data.get("k")
+                and text == MEDKIT_NOTICE):
+            self.medkit_notice = True
         if closed and button is None:
             for key in list(self.prompts):
                 if key.startswith("notice_"):
@@ -108,7 +123,6 @@ class StoryMenus:
             return
         if data.get("o") != 1:
             return
-        text = task_key(data.get("i")).rstrip(".")
         engine = (self.stage in ("enter_first", "start_engine") and data.get("t") == 5
                   and data.get("k") == ">>" and text == "двигатель автомобиля выключен")
         info = data.get("t") == 3 and not data.get("k") and text in STORY_NOTICES
@@ -152,7 +166,7 @@ class StoryMenus:
             if (opening and self.stage != "kiosk" and caller and task_key(data.get("b")) == "ответить"
                     and (any(s in text for s in caller[1]) or
                          (not text and header == "дядя слава"
-                          and self.stage in ("drive_shop", "exit_shop", "drive_style")))
+                          and self.stage in LINES))
                     and type(data.get("t")) is int and 0 <= data["t"] <= 255):
                 if self.garage.arrived and (not self.garage.closed or self.garage.failed
                                             or header != "дядя слава" or self.slava_answered):
@@ -187,6 +201,24 @@ class StoryMenus:
             stage, index = prompt.values
             self.line_counts[stage] = index + 1
 
+    def _inventory(self, data):
+        # A partial change is not a fresh list. Never use a pre-move slot or
+        # open /inv over a trade window. Only a new personal snapshot unlocks use.
+        action = data.get("t")
+        if data.get("c") == 1 or data.get("open") is False or action in (16, 34):
+            self.inventory_open = False
+            self.inventory = None
+        elif action == 17 or type(data.get("i", 0)) is not int or data.get("i", 0) != 0:
+            self.inventory_open = True
+            self.inventory = None
+        elif data.get("o") == 1:
+            self.inventory_open = True
+            rows = data.get("it")
+            self.inventory = (list(rows) if isinstance(rows, list)
+                              and self.stage in ("medkit_use", "canister_use", "repair_use") else None)
+        elif "it" in data or (action is not None and action not in (20, 33)):
+            self.inventory = None
+
     def receive(self, interface, data, ids):
         closed = data.get("c") == 1 and data.get("o") != 1
         if self.stage == "drive_style" and interface == 28:
@@ -198,12 +230,7 @@ class StoryMenus:
             return
         self._receive_prompt(interface, data, ids, closed)
         if interface == ids.INVENTORY:
-            if closed or data.get("t") in (16, 34):
-                self.inventory = None
-            elif data.get("o") == 1:
-                items = data.get("it")
-                self.inventory = (list(items) if data.get("i", 0) == 0 and isinstance(items, list)
-                                  and self.stage in ("medkit_use", "canister_use", "repair_use") else None)
+            self._inventory(data)
         elif interface == ids.REWARD and closed:
             self.rewards = []
         elif interface == ids.CASES and self.stage == "gift":
@@ -219,15 +246,14 @@ class StoryMenus:
                 self.prizes = []
         if self.stage not in TITLES or interface in (ids.REWARD, ids.CASES, ids.INVENTORY, ids.SHOP_FOOD):
             return
-        if closed or data.get("open") is False:
+        body = data.get("menu", data)
+        if (closed or data.get("open") is False or not isinstance(body, dict)
+                or body.get("open") is False or body.get("c") == 1):
             if interface == self.source:
                 self.menu = self.source = None
             return
-        body = data.get("menu", data)
-        if not isinstance(body, dict):
-            return
         title = task_key(body.get("title", data.get("title")))
-        opening = data.get("o") == 1 or body.get("open") is True
+        opening = data.get("o") == 1 or data.get("open") is True or body.get("open") is True
         if opening or title or self.source != interface:
             if title not in TITLES[self.stage]:
                 if self.source == interface:
@@ -235,21 +261,24 @@ class StoryMenus:
                 return
             if not opening and self.source != interface:
                 return
-            if data.get("o") == 1 or self.source != interface:
+            if opening or self.source != interface:
                 self.menu = {}
             self.source = interface
         if self.menu is None:
             return
         new = dict(self.menu)
         # Never reuse a previous total with a changed selection or quantity.
-        if any(k in body for k in ("selected_id", "selected", "liters", "unit_price", "recommended")):
+        if "currency" in data or any(k in body for k in (
+                "selected_id", "selected", "liters", "unit_price", "recommended", "currency")):
             new.pop("total", None)
         new.update(body, open=True)
         if title:
             new["title"] = title
-        if data.get("currency", "RUB_GAME") != "RUB_GAME":
+        if "currency" in data and ("currency" not in body or data["currency"] != "RUB_GAME"):
             new["currency"] = data["currency"]
-        if self.stage == "refuel":
+        if self.stage in FUEL_STAGES:
+            if data.get("premium") or data.get("donate") or data.get("disabled"):
+                new["disabled"] = True
             for key in ("recommended", "selected"):
                 value = new.get(key)
                 if str(value) in ("92", "95", "98", "100"):

@@ -29,6 +29,14 @@ class StoryLogTests(unittest.TestCase):
         for expected in ("Ivan_Petrov", "Добыть руду", "21/28", "84%", "Начало добычи"):
             self.assertIn(expected, log)
 
+    def test_medkit_result_survives_change_of_objective_without_duplication(self):
+        result = "Аптечка · слот 4 · HP 50 → 100"
+        for action in (result, "24/7 · вышел из интерьера"):
+            details = dict(self.details, story_medkit=result, story_action_status=action)
+            log = format_story_log(1, self.info, details, True)
+            self.assertEqual(log.count(result), 1)
+            self.assertIn(action, log)
+
     def test_waiting_and_stopped(self):
         self.assertIn("ещё не получено", format_story_log(1, {"event": "ожидает запуска"}, {}, False))
         self.info["stop"] = True

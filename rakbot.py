@@ -605,9 +605,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
     def on_inventory(api, items, skin):
         nonlocal inventory
         with lock:
+            # Only the full onReceiveJSON event includes inventory type and close state.
             inventory = clean(json.dumps(items, ensure_ascii=False))
-            if story_mode and menus.stage in ITEM_TASKS:
-                menus.inventory = list(items) if isinstance(items, list) else []
 
     @emitter.on("onRewardList", sync=True)
     def on_story_rewards(api, rewards):
@@ -1451,6 +1450,8 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                        "story_progress": story_guard.snapshot() if story_mode else None,
                        "spawn_approach": approach_status,
                        "story_action_status": action_status,
+                       "story_medkit": (story_actions.medkit.describe()
+                                        if story_mode and story_actions.medkit else None),
                        "story_engine": (transport.engine_error or transport.engine_status) if story_mode else None,
                        "story_shop": shop_visit.snapshot() if shop_visit else None,
                        "story_kiosk": kiosk_summary,
@@ -1732,7 +1733,11 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         if video_stage != "enter_style_car" or not video_ready:
                             transport.stop_return(bot.api)
                         route_stage = video_stage
-                        if video_ready:
+                        if story_actions.medkit is not None:
+                            trip_status = story_actions.medkit.observe(bot.api, video_stage, menus.medkit_notice)
+                        if video_stage == "drive_fuel" and menus.menu is not None:
+                            trip_status = "АЗС · меню открылось, жду задания заправить автомобиль"
+                        if video_ready and not trip_status:
                             trip_status = transport.first_engine(bot.api, video_stage)
                             if video_stage in SHOP_EXITS and bot.api.getbotinterior() == 0:
                                 trip_status = "24/7 · вышел из интерьера, жду следующую цель"
@@ -1807,7 +1812,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         source = "Checkpoint"
                         if (not routed and not video_busy and kiosk_run is None and not tutorial_walk_attempted and not npc_keys and not npc
                                 and (not tutorial or not story_actions.pending_dialog(bot.api.GetDialog()))
-                                and not (story_mode and menus.stage == "parking")
+                                and not (story_mode and (menus.stage == "parking" or menus.stage in ITEM_TASKS))
                                 and not (story_mode and menus.stage in BUY_TASKS
                                          and any("/buy" in l.get("text", "").lower() for l in nearby_labels))
                                 and not (story_mode and story_guard.snapshot()["stage_id"] == "uniform"
@@ -1941,6 +1946,7 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                         action_checkpoint = checkpoint
                         action_icons = dict(map_icons) if menus.stage in ENTER_CAR | {"parking"} else {}
                         action_inventory = menus.inventory
+                        inventory_open = menus.inventory_open
                         action_cases = menus.cases
                         action_prizes = menus.prizes
                         action_rewards = menus.rewards
@@ -2035,7 +2041,20 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                                 else:
                                     action_note = transport.exit(story_actions, action_api)
                             elif action_stage in ITEM_TASKS:
-                                action_note = story_actions.tick_inventory(action_api, action_stage, action_inventory, action_inventory is not None)
+                                if action_stage == "medkit_use" and menus.medkit_notice and story_actions.medkit is None:
+                                    story_actions.status = "Аптечка уже применена · жду смены задания"
+                                elif (action_stage == "medkit_use" and (sync != "onfoot"
+                                        or not action_api.getbotinterior() or action_api.getbottargetposition() is not None)):
+                                    story_actions.status = "Аптечка · жду остановки у прилавка в 24/7"
+                                else:
+                                    action_note = story_actions.tick_inventory(
+                                        action_api, action_stage, action_inventory, inventory_open,
+                                        current=lambda: not story_actions.pending_dialog(action_api.GetDialog())
+                                        and not manual_control_pending() and not story_disconnected and bot.session.connected
+                                        and story_guard.allowed and action_stage == menus.stage
+                                        and not (action_stage == "medkit_use" and menus.medkit_notice)
+                                        and menus.inventory is action_inventory and menus.inventory_open == inventory_open
+                                        and not (tutorial_npc or npc_keys or menus.next_prompt()))
                             elif action_stage in BUY_TASKS:
                                 action_note = story_actions.tick_shop(action_api, action_stage, action_labels,
                                     action_api.getbotposition(), action_frozen is False and action_api.getbotsyncstate() == "onfoot")
@@ -2055,13 +2074,14 @@ def worker(profile, mode, tutorial=False, stats=False, levelup=False, cbt2=False
                             elif action_stage == "refuel":
                                 get_quote = getattr(action_api, "get_story_fuel_quote", None)
                                 quote = get_quote() if callable(get_quote) else live_menu
-                                if quote is None:
-                                    story_actions.status = "АЗС: нет подтверждённого меню или адаптера оплаты"
-                                else:
+                                if not transport.driving_assigned(action_api) or action_api.getbottargetposition() is not None:
+                                    story_actions.status = "АЗС · жду остановки за рулём сюжетной машины"
+                                elif quote is None:
+                                    story_actions.status = "АЗС · нет подтверждённого меню или адаптера оплаты"
+                                elif (story_guard.allowed and menus.stage == action_stage and not story_disconnected
+                                        and not manual_control_pending() and bot.session.connected):
                                     action_note = story_actions.tick_fuel(
-                                        action_api if callable(get_quote) else controls, action_stage, quote,
-                                        action_api.getbotsyncstate() in ("vehicle","driver","invehicle")
-                                        and action_api.getbottargetposition() is None)
+                                        action_api if callable(get_quote) else controls, action_stage, quote, True)
                             elif action_stage == "gift":
                                 if action_prizes or action_cases or story_actions.case_requested:
                                     action_note = story_actions.tick_case(action_api, action_stage, action_cases, action_prizes)

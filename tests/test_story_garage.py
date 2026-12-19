@@ -102,6 +102,38 @@ class GarageTests(unittest.TestCase):
         self.assertFalse(menus.line_counts)
         self.assertFalse(menus.garage.arrived)
 
+    def test_calls_after_fuel_and_second_shop(self):
+        menus = StoryMenus()
+        for stage, lines in [
+                ("leave_fuel", ("Алло! Ну что, на месте? И даже толкать не пришлось?",
+                                "Тогда канистру прикупи, чтобы больше так не облажаться.",
+                                "А, и ремонтный набор не забудь! Знаю я вас, лихачей.")),
+                ("enter_second_car", ("Алло! Слушай, а как у тебя с деньгами? На меня не рассчитывай.",
+                                      "Вот что, если хочешь заработать — езжай к шахте."))]:
+            menus.enter(stage)
+            def receive(text):
+                menus.receive(114, dict(o=1, d=4, t="Дядя Слава: " + text), IDS)
+            receive(lines[0])
+            self.assertNotIn("line", menus.prompts)
+            menus.receive(65, dict(PHONE, s="Нажмите 'Ответить' для ответа на звонок дяди Славы."), IDS)
+            phone = menus.next_prompt()
+            phone.sent = True
+            menus.sent_prompt(phone)
+            receive(lines[-1])
+            self.assertNotIn("line", menus.prompts)
+            with patch("time.monotonic", return_value=10) as clock:
+                for i, text in enumerate(lines):
+                    receive(text)
+                    clock.return_value += 3
+                    self.assertIsNone(menus.next_prompt())
+                    clock.return_value += 1
+                    prompt = menus.next_prompt()
+                    self.assertEqual(prompt.values, (stage, i))
+                    prompt.sent = True
+                    menus.sent_prompt(prompt)
+                    receive(text)
+                    self.assertIsNone(menus.next_prompt())
+
     def test_reference_task_variants_still_require_previous_milestone(self):
         guard = StoryGuard()
         guard.observe("Отправьтесь в стайлинг центр")

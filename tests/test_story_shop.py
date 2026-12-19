@@ -136,24 +136,62 @@ class ShopTests(unittest.TestCase):
                       [22, 0, 1, 0, 0], [22, 1, -1, 0, 0], [22, 1, True, 0, 0], [58, 22, 1, 0, 0]):
             self.assertIsNone(named_inventory_item(items, "аптечка", None))
 
-    def test_no_use_of_stale_inventory_or_repeat_after_close_error(self):
-        for ok in (True, False):
+    def test_one_open_one_use_no_retry_even_after_failure(self):
+        for result in (True, False, RuntimeError("timeout")):
             actions = StoryActions()
-            items = [22, 1, 1, 0, 0]
             self.api.reset_mock()
-            self.api.send_json.return_value = ok
+            self.api.inventory_action.side_effect = [result]
             with patch("time.monotonic", return_value=0) as clock:
                 actions.tick_inventory(self.api, "medkit_use", None, False)
-                actions.tick_inventory(self.api, "medkit_use", items, True)
-                clock.return_value = 2
-                actions.tick_inventory(self.api, "medkit_use", items, True)
-                self.api.open_inventory.assert_called_once()
-                clock.return_value = 3
-                for _ in range(5):
-                    actions.tick_inventory(self.api, "medkit_use", items, True)
-            self.assertEqual(self.api.open_inventory.call_count, 2 if ok else 1)
-            self.api.send_json.assert_called_once_with(33, {"t": 16})
+                for _ in range(3):
+                    actions.tick_inventory(self.api, "medkit_use", [22, 1, 7, 0, 0], True)
+                clock.return_value = 15
+                actions.tick_inventory(self.api, "medkit_use", None, False)
+                actions.tick_inventory(self.api, "medkit_use", [22, 1, 8, 0, 0], True)
+                self.assertIn("повтор отключён", actions.status)
+            self.api.open_inventory.assert_called_once_with()
+            self.api.send_json.assert_not_called()
+            self.api.inventory_action.assert_called_once_with(22, 19, position=7, old_position=7)
+            self.assertEqual(actions.medkit is not None, result is True)
+
+    def test_displayed_name_and_positive_unambiguous_quantity(self):
+        kit = dict(name="Аптечка (1 ед. )", ga=22, s=4, count=1)
+        self.assertEqual(named_inventory_item([kit], "аптечка", None), (22, 4))
+        for rows in ([dict(kit, count=0)], [dict(kit, quantity=False)], [dict(kit, name="Аптечка (0 ед.)")],
+                     [kit, dict(ga=58, s=4)], [kit, 1], [kit, dict(name="Аптечка")]):
+            self.assertIsNone(named_inventory_item(rows, "аптечка", None), rows)
+
+    def test_delayed_inventory_and_move_while_reading_health(self):
+        actions = StoryActions()
+        with patch("time.monotonic", return_value=10) as clock:
+            actions.tick_inventory(self.api, "medkit_use", None, False)
+            clock.return_value = 22
+            actions.tick_inventory(self.api, "medkit_use", None, False)
+            self.assertIn("нет свежего списка", actions.status)
+            actions.tick_inventory(self.api, "medkit_use", [22, 1, 3, 0, 0], True, current=lambda: False)
             self.api.inventory_action.assert_not_called()
+            actions.tick_inventory(self.api, "medkit_use", [22, 1, 0, 0, 0], True, current=lambda: True)
+        self.api.open_inventory.assert_called_once_with()
+        self.api.inventory_action.assert_called_once_with(22, 19, position=0, old_position=0)
+
+    def test_health_does_not_change_quest_and_animation_is_scoped_to_first_exit(self):
+        actions = StoryActions()
+        self.api.getbothealth.return_value = 50
+        with patch("time.monotonic", return_value=0) as clock:
+            actions.tick_inventory(self.api, "medkit_use", [22, 1, 1, 0, 0], True)
+            use = actions.medkit
+            self.api.getbothealth.return_value = 100
+            self.assertIsNone(use.observe(self.api, "medkit_use", False))
+            self.assertIn("жду смены задания", use.describe())
+            self.assertNotIn("игра подтвердила", use.describe())
+            self.assertIsNone(use.observe(self.api, "medkit_use", True))
+            clock.return_value = 4
+            self.assertIsNone(use.observe(self.api, "exit_second_shop", False))
+            self.assertIn("анимации", use.observe(self.api, "exit_shop", False))
+            clock.return_value = 6
+            self.assertIsNone(use.observe(self.api, "exit_shop", False))
+            self.assertIn("HP 50 → 100", use.describe())
+            self.api.setbothealth.assert_not_called()
 
     def test_rejected_command_blocks_driving_without_spam(self):
         self.api.sendchat.return_value = False

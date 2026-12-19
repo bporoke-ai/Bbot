@@ -174,6 +174,64 @@ class StorySequence(unittest.TestCase):
         menus.receive(33, dict(o=1, i=1, it=[22, 1, 4, 0, 0]), IDS)
         self.assertIsNone(menus.inventory)
 
+    @unittest.skipUnless((rakbot.ENGINE / "bot.py").is_file(), "requires cached PyRakBR")
+    def test_medkit_with_pinned_engine_and_mock_transport(self):
+        # Exercise the pinned API without creating sockets or contacting a server.
+        with patch.object(sys, "path", [str(rakbot.ENGINE), *sys.path]), patch.dict(sys.modules):
+            from samp.api import BotAPI
+            from samp.interfaces import InterfaceID
+            session = Mock()
+            session.connected = True
+            session.players.bot.health = 50
+            session.send_json.return_value = True
+            api = BotAPI(session)
+            actions, menus = StoryActions(), StoryMenus()
+            menus.enter("medkit_use")
+
+            def tick():
+                actions.tick_inventory(api, menus.stage, menus.inventory, menus.inventory_open)
+
+            with patch.object(api, "sendchat", wraps=api.sendchat) as chat:
+                tick()
+                tick()
+                chat.assert_called_once_with("/inv")
+            menus.receive(33, dict(o=1, i=0, it=[58, 1, 0, 0, 0, 22, 1, 7, 0, 0]), InterfaceID)
+            tick()
+            menus.receive(33, dict(t=19), InterfaceID)
+            menus.receive(33, dict(c=1), InterfaceID)
+            tick()
+            session.send_json.assert_called_once_with(33, {"t": 19, "ga": 22, "s": 7, "os": 7})
+            self.assertEqual(session.players.bot.health, 50)
+
+    def test_trade_close_and_partial_inventory_changes_invalidate_slots(self):
+        menus = StoryMenus()
+        menus.enter("medkit_use")
+        own = dict(o=1, i=0, it=[22, 1, 4, 0, 0])
+        for data in (dict(t=17), dict(t=19), dict(t=23), dict(t=18), dict(o=1, i=1),
+                     dict(o=1, i=0), dict(o=1, i=False, it=own["it"]), dict(it=[])):
+            menus.receive(33, own, IDS)
+            menus.receive(33, data, IDS)
+            self.assertTrue(menus.inventory_open)
+            self.assertIsNone(menus.inventory)
+        for data in (dict(t=16), dict(t=34), dict(c=1), dict(own, c=1)):
+            menus.receive(33, own, IDS)
+            menus.receive(33, data, IDS)
+            self.assertFalse(menus.inventory_open)
+            self.assertIsNone(menus.inventory)
+
+    def test_only_game_medkit_banner_counts_as_use_notice(self):
+        menus = StoryMenus()
+        menus.enter("medkit_use")
+        banner = dict(o=1, t=3, i="Вы использовали аптечку. Здоровье пополнено на 60 единиц.")
+        for changed in (dict(c=1), dict(t=5), dict(k="Да"), dict(i="Цель изменена")):
+            menus.receive(13, dict(banner, **changed), IDS)
+            self.assertFalse(menus.medkit_notice)
+        menus.receive(13, banner, IDS)
+        menus.enter("exit_shop")
+        self.assertTrue(menus.medkit_notice)
+        menus.enter("enter_style_car")
+        self.assertFalse(menus.medkit_notice)
+
     def test_leave_only_assigned_car_at_destination(self):
         api = Mock()
         api.getbotinterior.return_value = 0
@@ -226,7 +284,7 @@ class StorySequence(unittest.TestCase):
         parked_at = door_shown = door_removed = None
         phone = dict(o=1, h="Дядя Слава", b="Ответить", t=2,
                      s="Нажмите 'Ответить' для ответа на звонок дяди Славы.")
-        driver_times = []
+        driver_times, medkit_times = [], []
         def register(event, **kw):
             def bind(fn):
                 callbacks[fn.__name__] = fn
@@ -264,6 +322,8 @@ class StorySequence(unittest.TestCase):
         interactions_at_exit = []
         def move(*pos, **kwargs):
             nonlocal door_removed
+            if video and events[-1] == "exit_shop":
+                medkit_times.append(now[0])
             api.getbotposition.return_value = pos
             if kwargs["mode"] == "vehicle":
                 api.sendchat.assert_called_once_with("/e")
@@ -365,9 +425,8 @@ class StorySequence(unittest.TestCase):
             callbacks["on_ui"](api, 87, {"o": 1, "id": 22})
             return True
         def inventory():
-            # Same flat five-field layout, with the medkit moving for the second view.
-            slot = 1 if api.open_inventory.call_count == 1 else 4
-            items = [58, 1, 0, 0, 0, 22, 1, slot, 0, 0]
+            api.getbothealth.return_value = 50
+            items = [58, 1, 0, 0, 0, 22, 1, 1, 0, 0]
             callbacks["on_inventory"](api, items, 0)
             callbacks["on_ui"](api, 33, dict(o=1, i=0, it=items))
             return True
@@ -399,8 +458,12 @@ class StorySequence(unittest.TestCase):
                 quest(7)
                 callbacks["on_ui"](api, 87, {"c": 1})
             elif events[-1] == "medkit_use" and api.inventory_action.called:
+                medkit_times.append(now[0])
                 callbacks["on_ui"](api, 33, {"c": 1})
+                api.getbothealth.return_value = 100
                 quest(8)
+                callbacks["on_ui"](api, 13, dict(o=1, t=3,
+                    i="Вы использовали аптечку. Здоровье пополнено на 60 единиц."))
             elif events[-1] == "exit_pickup":
                 events.append("outside")
                 api.getbotposition.return_value = (2307.36, -1912.12, 21.85)
@@ -564,9 +627,12 @@ class StorySequence(unittest.TestCase):
                                                  (1, (1544.19, 416.25, 1001.04))])
                 self.assertEqual(api.pickup_interact.call_count, interactions_at_exit[0])
                 self.assertEqual(api.SendDialogResponse.call_args_list, [call(r=1,l=0), call(r=1,l=1)])
-                self.assertEqual(api.open_inventory.call_count, 2)
-                api.send_json.assert_called_once_with(33, {"t": 16})
-                api.inventory_action.assert_called_once_with(22, 19, position=4, old_position=4)
+                api.open_inventory.assert_called_once_with()
+                api.send_json.assert_not_called()
+                api.inventory_action.assert_called_once_with(22, 19, position=1, old_position=1)
+                self.assertGreaterEqual(medkit_times[1] - medkit_times[0], 6)
+                self.assertIn("HP 50 → 100", details["story_medkit"])
+                self.assertIn("игра подтвердила", details["story_medkit"])
                 return
             if visit:
                 expected.extend(["exit", "door"])

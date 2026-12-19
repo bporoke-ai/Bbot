@@ -31,6 +31,16 @@ class ActionsTests(unittest.TestCase):
     def test_canister_yes(self):
         d=dialog("Покупка канистры","Канистра на этой заправке стоит 500 руб\nВы хотите купить ее?","Да","Нет",0)
         self.assertEqual(dialog_choice("canister",d),{"r":1,"i":""})
+        for value in ("1 500", "1.500", "500 руб + 500", "500 BC", "-500"):
+            changed = dict(d, dialog_info=d["dialog_info"].replace("500", value))
+            self.assertIsNone(dialog_choice("canister", changed), value)
+
+    def test_repair_kit_price_from_second_shop(self):
+        d = dialog("Магазин 24/7", "5. Лотерейный билет\t400 руб\n6. Ремонтный набор\t790 руб")
+        self.assertEqual(dialog_choice("repair_buy", d), {"r": 1, "l": 1})
+        for price in ("791", "0", "1 790", "790 BC", "790 руб\n7. Ремонтный набор 900"):
+            changed = dict(d, dialog_info=d["dialog_info"].replace("790", price))
+            self.assertIsNone(dialog_choice("repair_buy", changed), price)
     def test_never_skip(self):
         d=dialog("Покупка канистры","Купить канистру? Сократить поездку?","Да","Нет",0)
         self.assertIsNone(dialog_choice("canister",d))
