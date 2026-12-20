@@ -32,6 +32,35 @@ def coordinates(xyz, origin=None):
     return text if not origin else f"{text} · осталось {math.dist(origin, xyz):.2f} м"
 
 
+def receipt_lines(details, stage):
+    facts = details.get("story_receipts") or {}
+    if not isinstance(facts, dict):
+        facts = {}
+    if "recommended_octane" in facts and stage in ("drive_fuel", "refuel"):
+        yield f"АЗС · игра рекомендует АИ-{facts['recommended_octane']}"
+    if "fuel_liters" in facts and "fuel_cost" in facts:
+        yield f"Чек АЗС · {facts['fuel_liters']} л за {facts['fuel_cost']} ₽"
+    interval = facts.get("mine_range")
+    if (stage == "uniform" and isinstance(interval, (tuple, list)) and len(interval) == 3
+            and all(type(x) is int for x in interval)):
+        start, end, size = interval
+        yield f"Шахта · участок шкалы {start}–{end} из {size}"
+    if "ore_delivered_kg" in facts:
+        yield f"На ленту доставлено {facts['ore_delivered_kg']} кг руды"
+    if "shift_ore_kg" in facts and "shift_rubles" in facts:
+        yield f"Итог смены · {facts['shift_ore_kg']} кг, заработано {facts['shift_rubles']} ₽"
+    gift = details.get("story_gift") or {}
+    state = {"prompt": "жду список кейсов", "menu": "получен список кейсов",
+             "preview": "показан результат", "notified": "получено уведомление о выдаче в «Добычу»"}
+    if isinstance(gift, dict) and gift.get("stage") in state:
+        yield "Подарок · " + state[gift["stage"]]
+        formats = {"rubles": "{:,} ₽", "level": "уровень {}", "xp": "{} ед. опыта"}
+        amounts = [fmt.format(gift[key]).replace(",", " ") for key, fmt in formats.items()
+                   if type(gift.get(key)) is int]
+        if amounts:
+            yield "Сообщения игры · " + ", ".join(amounts)
+
+
 def story_infos(shared):
     state = shared.get("levelup") or {}
     if not shared.get("batch") or state.get("batch") != shared["batch"]:
@@ -70,6 +99,9 @@ def format_story_log(number, info, details, alive, compact=False):
         lines.append("Подключение: " + clean(failure.get("reason"), 350))
     task = clean(details.get("tutorial_task"), 90 if compact else 250)
     prefix = "Задание: " if alive else "Последнее задание: "
+    if not task and details.get("story_hidden_task"):
+        task = clean(details["story_hidden_task"], 90 if compact else 250)
+        prefix = "Панель скрыта · последнее задание · " if alive else prefix
     lines.append(prefix + (task or "ещё не получено"))
     stage, total = p.get("stage"), p.get("total")
     if type(stage) is int and type(total) is int and 0 <= stage <= total and total > 0:
@@ -81,6 +113,7 @@ def format_story_log(number, info, details, alive, compact=False):
                      + clean(action, 65 if compact else 250))
     if not compact:
         lines.extend(location_lines(details, p.get("stage_id")))
+        lines.extend(receipt_lines(details, p.get("stage_id")))
         if details.get("story_medkit") and details["story_medkit"] != action:
             lines.append(clean(details["story_medkit"], 190))
         if p.get("stage_id") == "kiosk":

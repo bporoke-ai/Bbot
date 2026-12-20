@@ -14,8 +14,8 @@ def finite(v):
 
 
 class MineController:
-    def __init__(self, clock=time.monotonic):
-        self.clock = clock
+    def __init__(self, clock=None):
+        self.clock = clock or time.monotonic
         self.rounds = set()
         self.status = "Шахта: ожидание задания"
         self.last_phase = None
@@ -34,6 +34,8 @@ class MineController:
             if finite(p) and 0 <= p <= 100:
                 self.last_progress = p
                 self.status = f"Раскопка руды: {p:g}%"
+            else:
+                self.status = "Раскопка руды · жду шкалу мини-игры"
             return None
         if phase == "success":
             self.status = "Шахта: добыча подтверждена интерфейсом; ждём задание сдачи"

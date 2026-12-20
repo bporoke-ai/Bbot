@@ -7,7 +7,8 @@
   "food_max_cost": 100,
   "levelup_kiosk": {
     "food_max_cost": null,
-    "food_client_choice": 8
+    "food_client_choice": 8,
+    "food_balance_choice": 32
   },
   "fuel_max_cost": 5000,
   "mine_adapter": {

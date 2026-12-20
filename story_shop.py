@@ -15,19 +15,20 @@ ENTRY_WAIT = 10
 
 
 def parking_marker(goal):
-    # The parking icon (2307.18, -1918.46) is 1.18 m from the older car stop.
-    return goal is not None and math.dist(goal, routes()["drive_shop.vehicle"]["points"][-1]) <= 2
+    # Both the parking stop and the door can be offset from the recording.
+    return (goal is not None and math.dist(goal, routes()["drive_shop.vehicle"]["points"][-1]) <= 12
+            and math.dist(goal, routes()["drive_shop.walk"]["points"][-1]) > 4)
 
 
 def shop_marker(feed):
     """Prefer the current 24/7 icon over a checkpoint left from driving."""
     door = routes()["drive_shop.walk"]["points"][-1]
-    pins = {p for p in feed.icons.values() if math.dist(p, door) <= 1}
+    pins = {p for p in feed.icons.values() if math.dist(p, door) <= 4}
     if len(pins) == 1:
         return pins.pop()
-    parking = next((p for p in feed.icons.values() if parking_marker(p)), None)
-    if parking:
-        return parking
+    parking = {p for p in feed.icons.values() if parking_marker(p)}
+    if len(parking) == 1 and not pins:
+        return parking.pop()
     goal = feed.snapshot()["goal"]
     # Only an active icon can keep the driver waiting at the recorded stop.
     return None if parking_marker(goal) else goal
@@ -75,7 +76,7 @@ class ShopVisit:
         if self.entrance != "drive_shop":
             return
         recorded = routes()["drive_shop.walk"]["points"][-1]
-        visible = goal is not None and math.dist(goal, recorded) <= 1
+        visible = goal is not None and math.dist(goal, recorded) <= 4
         if self.pin_visible != visible:
             self.note("Получена метка двери 24/7" if visible else "Метка двери снята, жду переноса")
         if visible:

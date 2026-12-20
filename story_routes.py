@@ -21,13 +21,14 @@ def routes():
 
 
 class RecordedRoute:
-    def __init__(self, clock=time.monotonic):
-        self.clock = clock
+    def __init__(self, clock=None):
+        self.clock = clock or time.monotonic
         self.key = None
         self.move_id = None
         self.index = 0
         self.failed = False
         self.transferred = False
+        self.vehicle_stop = None
         self.finish = None
         self.status = None
 
@@ -80,7 +81,7 @@ class RecordedRoute:
                 return True
         return False
 
-    def tick(self, api, stage, ready, car, *, hired=False, door_target=None):
+    def tick(self, api, stage, ready, car, *, hired=False, door_target=None, vehicle_target=None):
         """Return True while the recording owns movement or its arrival action.
 
         A pause preserves the cursor. A new task or change of transport selects
@@ -97,6 +98,7 @@ class RecordedRoute:
             self.index = None
             self.failed = False
             self.transferred = False
+            self.vehicle_stop = None
             self.finish = self.status = None
         leg = routes().get(key)
         if not leg:
@@ -122,6 +124,17 @@ class RecordedRoute:
 
         pos = point(api.getbotposition())
         points = leg["points"]
+        # At the shop the door often replaces the parking marker just after
+        # stopping. Re-align only if the parking marker remains for two seconds.
+        adjust_stop = (key == "drive_style.vehicle" or key == "drive_shop.vehicle" and self.finish
+                       and self.clock() - self.arrived_at >= 2)
+        if (adjust_stop and self.move_id is None and point(vehicle_target)
+                and math.dist(vehicle_target, points[-1]) <= 12 and abs(vehicle_target[2] - points[-1][2]) <= 3):
+            self.vehicle_stop = vehicle_target
+            if self.finish and pos and math.dist(pos, vehicle_target) > 1.1:
+                self.index, self.finish = len(points) - 1, None
+        if self.vehicle_stop is not None:
+            points = points[:-1] + [self.vehicle_stop]
         if door_target is not None:
             points = points[:-1] + [door_target]
             if self.finish and pos and math.dist(pos, door_target) > DOOR_TOLERANCE:

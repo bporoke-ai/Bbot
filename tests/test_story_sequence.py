@@ -283,8 +283,14 @@ class StorySequence(unittest.TestCase):
     def test_worker_video_from_parking_through_both_calls_and_medkit(self):
         self.replay_opening(missing_close=False, road_markers=False, visit="video")
 
-    def test_worker_restarts_medkit_hold_after_movement_during_menu(self):
+    def test_worker_restarts_medkit_hold_after_movement(self):
         self.replay_opening(missing_close=False, road_markers=False, visit="interrupted")
+
+    def test_native_shop_exit_and_direct_styling_task_without_seat_prompt(self):
+        self.replay_opening(missing_close=False, road_markers=False, visit="direct")
+
+    def test_worker_from_spawn_through_mine_to_tutorial_gift(self):
+        self.replay_opening(missing_close=False, road_markers=False, visit="direct", through_gift=True)
 
     def test_worker_closes_both_kiosk_and_car_guides_reliably(self):
         self.replay_opening(missing_close=False, car_guide=True)
@@ -298,10 +304,11 @@ class StorySequence(unittest.TestCase):
     def test_worker_confirmed_kiosk_delivery_without_menu(self):
         self.replay_opening(missing_close=True, client_only=True, acknowledged=True)
 
-    def replay_opening(self, *, missing_close, client_only=False, acknowledged=False, car_guide=False, road_markers=True, visit=None):
+    def replay_opening(self, *, missing_close, client_only=False, acknowledged=False, car_guide=False,
+                       road_markers=True, visit=None, through_gift=False):
         events, callbacks, presses = [], {}, []
-        video = visit in ("video", "interrupted")
-        extra_wait = 8 if visit == "interrupted" else 4 if video else 0
+        video = visit in ("video", "interrupted", "direct")
+        extra_wait = 4 if visit == "interrupted" else 1.8 if video else 0
         door = (2310.35, -1911.83, 22.01) if visit == "position_first" else (2310.50, -1911.68, 22.01)
         parking = (2307.18, -1918.46, 21.0)
         parked_at = door_shown = door_removed = None
@@ -351,12 +358,14 @@ class StorySequence(unittest.TestCase):
             api.getbotposition.return_value = pos
             if kwargs["mode"] == "vehicle":
                 api.sendchat.assert_called_once_with("/e")
-                if events[-1] == "drive_style":
+                if events[-1] in ("drive_style", "resumed"):
                     self.assertEqual(api.getbotvehicle(), dict(vehicle_id=17, seat_id=0))
                     self.assertEqual(api.getbotsyncstate(), "vehicle")
                     return 1
                 if events[-1] == "drive_fuel":
                     events.append("on_road_to_fuel")
+                    if through_gift:
+                        return 1
                     raise End()
                 if events[-1] != "driving":
                     events.append("driving")
@@ -420,7 +429,7 @@ class StorySequence(unittest.TestCase):
             api.getbotsyncstate.return_value = "vehicle"
             api.getbotvehicle.return_value = dict(vehicle_id=key, seat_id=seat_id)
             if video:
-                if events[-1] == "second_call":
+                if events[-1] in ("second_call", "drive_style"):
                     self.assertEqual(key, 17)
                     events.append("reboard")
                     api.getbotsyncstate.return_value = "onfoot"
@@ -464,6 +473,8 @@ class StorySequence(unittest.TestCase):
                 if parked_at is None:
                     parked_at = now[0]
                 if door_shown is None and now[0] - parked_at >= 1.5:
+                    if visit == "direct":
+                        callbacks["on_quest"](api, "Войдите в магазин 24/7")
                     callbacks["on_map_icon_off"](api, 0)
                     callbacks["on_map_icon"](api, 0, door, 85, 0)
                     door_shown = now[0]
@@ -482,16 +493,16 @@ class StorySequence(unittest.TestCase):
             elif events[-1] == "purchase" and api.session.send_json.call_count == 3:
                 quest(7)
                 callbacks["on_ui"](api, 87, {"c": 1})
-            elif events[-1] == "medkit_use" and api.inventory_action.called:
+            elif events[-1] == "medkit_use" and api.session.send_json.call_args.args[0] == 33:
                 medkit_times.append(now[0])
-                callbacks["on_ui"](api, 33, {"c": 1})
+                callbacks["on_ui"](api, 33, {"t": 19} if visit == "direct" else {"c": 1})
                 api.getbothealth.return_value = 100
                 quest(8)
                 callbacks["on_ui"](api, 13, dict(o=1, t=3,
                     i="Вы использовали аптечку. Здоровье пополнено на 60 единиц."))
             elif events[-1] == "medkit_use" and visit == "interrupted" and inventory_times:
                 elapsed = now[0] - inventory_times[0]
-                api.getbottargetposition.return_value = api.getbotposition() if 3 <= elapsed < 4 else None
+                api.getbottargetposition.return_value = api.getbotposition() if 1 <= elapsed < 2 else None
             elif events[-1] == "exit_pickup":
                 events.append("outside")
                 api.getbotposition.return_value = (2307.36, -1912.12, 21.85)
@@ -502,15 +513,23 @@ class StorySequence(unittest.TestCase):
                 callbacks["on_ui"](api, 65, phone)
             elif events[-1] == "outside" and api.send_call_notification_response.call_count == 2:
                 events.append("second_call")
-                callbacks["on_quest"](api, "Сесть в автомобиль")
+                if visit == "direct":
+                    quest(9)
+                else:
+                    callbacks["on_quest"](api, "Сесть в автомобиль")
                 car = dict(vehicle_id=17, model_id=1, x=2307.61, y=-1917.15, z=21.85)
                 api.getallvehicles.return_value = {17: car}
                 api.getvehicle.return_value = car
                 # The original car returns to the stream without a map icon.
             elif events[-1] == "reboard":
                 # The server may advance the task before driver sync switches locally.
-                quest(9)
-            elif events[-1] == "drive_style":
+                if visit == "direct":
+                    events.append("resumed")
+                else:
+                    quest(9)
+            elif events[-1] in ("drive_style", "resumed"):
+                if visit == "direct" and events[-1] == "drive_style":
+                    return
                 if api.getbotsyncstate() == "onfoot":
                     self.assertEqual(api.getbotposition(), (2307.61, -1917.15, 21.85))
                     api.getbotsyncstate.return_value = "vehicle"
@@ -553,9 +572,25 @@ class StorySequence(unittest.TestCase):
         api.SendDialogResponse.side_effect = choose_car
         api.setbotvehicle.side_effect = board
         now = [100.]
+        late = late_error = None
+        finished = False
         def sleep(delay):
-            nonlocal arrived_at, scans_at_door
+            nonlocal arrived_at, scans_at_door, late, late_error, finished
             now[0] += 0.25
+            if through_gift and events[-1] == "on_road_to_fuel":
+                if late is None:
+                    from slava_journey import continue_to_gift
+                    late = continue_to_gift(self, api, callbacks)
+                try:
+                    next(late)
+                except StopIteration:
+                    finished = True
+                    raise End()
+                except Exception as exc:
+                    # The production worker reports ordinary exceptions as a status.
+                    late_error = exc
+                    raise End()
+                return
             if video:
                 video_step()
             if acknowledged and api.session.send_json.called:
@@ -599,7 +634,7 @@ class StorySequence(unittest.TestCase):
             if visit and api.sendchat.call_count > 1:
                 events.append("counter")
                 raise End()
-            if now[0] > (195 if visit else 135) + extra_wait:
+            if now[0] > (200 if video else 195 if visit else 135) + extra_wait:
                 raise End()
         class Offline:
             def __init__(self,*args,**kwargs):
@@ -629,14 +664,26 @@ class StorySequence(unittest.TestCase):
             except End:
                 pass
             details = json.loads((Path(tmp)/"status.json").read_text())
+            if through_gift:
+                if late_error:
+                    raise AssertionError((details["story_action_status"], details["tutorial_trace"][-5:])) from late_error
+                self.assertTrue(finished, str((events, details.get("failure"), details["tutorial_trace"][-5:])))
+                self.assertEqual(details["story_progress"]["stage_id"], "gift")
+                self.assertFalse(details["story_progress"]["blocked"])
+                self.assertEqual(details["story_gift"], dict(stage="notified", rubles=20000, level=2, xp=8))
+                self.assertEqual(details["story_receipts"], dict(recommended_octane=95, fuel_cost=0,
+                    fuel_liters=107, mine_range=[50, 100, 100], ore_delivered_kg=17,
+                    shift_ore_kg=17, shift_rubles=250))
+                return
             expected = ["approach","kiosk","order" if client_only else "menu","return_first","parking","enter_first",
                         "drive_shop","driving"]
             if video:
                 self.assertIsNotNone(door_shown, "Вышел из машины до смены метки парковки на дверь")
                 self.assertIsNotNone(door_removed)
                 expected.extend(["exit", "medkit_buy", "counter", "purchase", "medkit_use", "exit_shop",
-                                 "exit_pickup", "outside", "second_call", "reboard", "drive_style",
-                                 "garage", "palette", "paint", "outside_garage", "third_call", "drive_fuel", "on_road_to_fuel"])
+                                 "exit_pickup", "outside", "second_call"])
+                expected.extend(["drive_style", "reboard", "resumed"] if visit == "direct" else ["reboard", "drive_style"])
+                expected.extend(["garage", "palette", "paint", "outside_garage", "third_call", "drive_fuel", "on_road_to_fuel"])
                 self.assertEqual(events, expected, str((details["story_action_status"], details["tutorial_trace"])))
                 self.assertGreaterEqual(driver_times[1] - driver_times[0], 4.53)
                 api.sendchat.assert_called_once_with("/e")
@@ -644,8 +691,11 @@ class StorySequence(unittest.TestCase):
                 self.assertEqual(api.send_call_notification_response.call_args_list,
                                  [call(notification_type=2, button=1)] * 3)
                 self.assertEqual(api.setbotvehicle.call_args_list, [call(17, seat_id=0), call(0), call(17, seat_id=0)])
+                inventory_requests = [call(33, {"ga": 22, "os": 1, "s": 1, "t": 19}, packet_name="interface_medkit_use")]
+                if visit == "direct":
+                    inventory_requests.append(call(33, {"t": 16}, packet_name="interface_inventory_close"))
                 self.assertEqual(api.session.send_json.call_args_list,
-                    [call(87, {"c": 1}, packet_name=GUIDE_CLOSE_PACKET)] * 3 + [
+                    [call(87, {"c": 1}, packet_name=GUIDE_CLOSE_PACKET)] * 3 + inventory_requests + [
                     call(13, {"b": 0, "s": -1, "t": 1}, packet_name="interface_notification_response"),
                     call(28, {"d": "FF000000", "t": 1, "m": 0}, packet_name="interface_tutorial_paint"),
                     ] + [call(114, {"c": 1}, packet_name="interface_npc_dialog_response")] * 3)
@@ -657,13 +707,11 @@ class StorySequence(unittest.TestCase):
                 self.assertEqual(api.SendDialogResponse.call_args_list, [call(r=1,l=0), call(r=1,l=1)])
                 api.open_inventory.assert_called_once_with()
                 api.send_json.assert_not_called()
-                api.inventory_action.assert_called_once_with(22, 19, position=1, old_position=1)
+                api.inventory_action.assert_not_called()
                 trace = details["tutorial_trace"]
                 hold = next(i for i, line in enumerate(trace) if "удерживаю слот 1" in line)
-                menu = next(i for i, line in enumerate(trace) if "«Использовать»" in line)
                 use = next(i for i, line in enumerate(trace) if "Использование · аптечка" in line)
-                self.assertLess(hold, menu)
-                self.assertLess(menu, use)
+                self.assertLess(hold, use)
                 self.assertEqual(sum("удерживаю слот 1" in line for line in trace),
                                  2 if visit == "interrupted" else 1)
                 self.assertGreaterEqual(medkit_times[0] - inventory_times[0], extra_wait)
