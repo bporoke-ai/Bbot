@@ -109,7 +109,7 @@ class StorySequence(unittest.TestCase):
         menus.enter("kiosk")
         menus.receive(IDS.CALL_NOTIFICATION, call, IDS)
         self.assertIsNone(menus.slava_call)
-        menus.enter("exit_shop")
+        menus.enter("enter_style_car")
         menus.receive(IDS.CALL_NOTIFICATION, call, IDS)
         self.assertEqual(menus.slava_call,2)
         menus.receive(IDS.CALL_NOTIFICATION, dict(call,h="Другой игрок"), IDS)
@@ -161,7 +161,7 @@ class StorySequence(unittest.TestCase):
 
     def test_dismiss_only_known_banners_and_ignore_trade_inventory(self):
         menus, api = StoryMenus(), Mock()
-        menus.enter("medkit_use")
+        menus.enter("repair_use")
         menus.receive(13, dict(o=1, t=3, i="Цель изменена", b=1, s=-1), IDS)
         menus.receive(13, dict(o=1, t=3, i="Пропустить обучение?", k="Да", b=0, s=2), IDS)
         prompt = menus.next_prompt()
@@ -174,57 +174,9 @@ class StorySequence(unittest.TestCase):
         menus.receive(33, dict(o=1, i=1, it=[22, 1, 4, 0, 0]), IDS)
         self.assertIsNone(menus.inventory)
 
-    @unittest.skipUnless((rakbot.ENGINE / "bot.py").is_file(), "requires cached PyRakBR")
-    def test_medkit_with_pinned_engine_and_mock_transport(self):
-        # Exercise the pinned API without creating sockets or contacting a server.
-        with patch.object(sys, "path", [str(rakbot.ENGINE), *sys.path]), patch.dict(sys.modules):
-            from samp.api import BotAPI
-            from samp.interfaces import InterfaceID
-            session = Mock()
-            session.connected = True
-            session.players.bot.health = 50
-            session.send_json.return_value = True
-            api = BotAPI(session)
-            actions, menus = StoryActions(), StoryMenus()
-            menus.enter("medkit_use")
-
-            def tick():
-                actions.tick_inventory(api, menus.stage, menus.inventory, menus.inventory_open)
-
-            with patch.object(api, "sendchat", wraps=api.sendchat) as chat:
-                tick()
-                tick()
-                chat.assert_called_once_with("/inv")
-            menus.receive(33, dict(o=1, i=0, it=[58, 1, 0, 0, 0, 22, 1, 7, 0, 0]), InterfaceID)
-            with patch("time.monotonic", return_value=0) as clock:
-                tick()
-                self.assertIn("удерживаю слот 7", actions.status)
-                self.assertEqual(actions.medkit_press.menu, {})
-                clock.return_value = 1.99
-                tick()
-                self.assertEqual(actions.medkit_press.menu, {})
-                clock.return_value = 2
-                tick()
-                self.assertIn("«Использовать»", actions.status)
-                self.assertEqual(actions.medkit_press.menu, {"Использовать": 19, "Удалить": 18})
-                clock.return_value = 3.99
-                tick()
-                session.send_json.assert_not_called()
-                self.assertIsNone(actions.medkit)
-                clock.return_value = 4
-                tick()
-                self.assertIsNone(actions.medkit_press)
-                self.assertIsNotNone(actions.medkit)
-                self.assertFalse(actions.medkit.notice)
-            menus.receive(33, dict(t=19), InterfaceID)
-            menus.receive(33, dict(c=1), InterfaceID)
-            tick()
-            session.send_json.assert_called_once_with(33, {"t": 19, "ga": 22, "s": 7, "os": 7})
-            self.assertEqual(session.players.bot.health, 50)
-
     def test_trade_close_and_partial_inventory_changes_invalidate_slots(self):
         menus = StoryMenus()
-        menus.enter("medkit_use")
+        menus.enter("repair_use")
         own = dict(o=1, i=0, it=[22, 1, 4, 0, 0])
         for data in (dict(t=17), dict(t=19), dict(t=23), dict(t=18), dict(o=1, i=1),
                      dict(o=1, i=0), dict(o=1, i=False, it=own["it"]), dict(it=[])):
@@ -237,19 +189,6 @@ class StorySequence(unittest.TestCase):
             menus.receive(33, data, IDS)
             self.assertFalse(menus.inventory_open)
             self.assertIsNone(menus.inventory)
-
-    def test_only_game_medkit_banner_counts_as_use_notice(self):
-        menus = StoryMenus()
-        menus.enter("medkit_use")
-        banner = dict(o=1, t=3, i="Вы использовали аптечку. Здоровье пополнено на 60 единиц.")
-        for changed in (dict(c=1), dict(t=5), dict(k="Да"), dict(i="Цель изменена")):
-            menus.receive(13, dict(banner, **changed), IDS)
-            self.assertFalse(menus.medkit_notice)
-        menus.receive(13, banner, IDS)
-        menus.enter("exit_shop")
-        self.assertTrue(menus.medkit_notice)
-        menus.enter("enter_style_car")
-        self.assertFalse(menus.medkit_notice)
 
     def test_leave_only_assigned_car_at_destination(self):
         api = Mock()
@@ -283,7 +222,7 @@ class StorySequence(unittest.TestCase):
     def test_worker_video_from_parking_through_both_calls_and_medkit(self):
         self.replay_opening(missing_close=False, road_markers=False, visit="video")
 
-    def test_worker_restarts_medkit_hold_after_movement(self):
+    def test_worker_defers_medkit_while_walking(self):
         self.replay_opening(missing_close=False, road_markers=False, visit="interrupted")
 
     def test_native_shop_exit_and_direct_styling_task_without_seat_prompt(self):
@@ -308,20 +247,21 @@ class StorySequence(unittest.TestCase):
                        road_markers=True, visit=None, through_gift=False):
         events, callbacks, presses = [], {}, []
         video = visit in ("video", "interrupted", "direct")
-        extra_wait = 4 if visit == "interrupted" else 1.8 if video else 0
+        extra_wait = 10 if video else 0
         door = (2310.35, -1911.83, 22.01) if visit == "position_first" else (2310.50, -1911.68, 22.01)
         parking = (2307.18, -1918.46, 21.0)
         parked_at = door_shown = door_removed = None
         phone = dict(o=1, h="Дядя Слава", b="Ответить", t=2,
                      s="Нажмите 'Ответить' для ответа на звонок дяди Славы.")
-        driver_times, medkit_times, inventory_times = [], [], []
+        driver_times, medkit_times, inventory_times, hint_times = [], [], [], []
+        second_lines = ("Алло! Ну что там, жить будешь?", "Слушай, раз уж я тебе свою машину дал,",
+                        "Сгоняй в сервис и освежи ей краску.")
         def register(event, **kw):
             def bind(fn):
                 callbacks[fn.__name__] = fn
                 return fn
             return bind
         api = Mock()
-        api.INVENTORY_ITEM_ACTIONS = {18: "delete_item", 19: "use_item"}
         diagnostics = rakbot.TutorialTransportDiagnostics()
         api.session.players.bot.frozen = False
         api.session.connected = True
@@ -357,7 +297,10 @@ class StorySequence(unittest.TestCase):
                 medkit_times.append(now[0])
             api.getbotposition.return_value = pos
             if kwargs["mode"] == "vehicle":
-                api.sendchat.assert_called_once_with("/e")
+                commands = [call("/e")]
+                if "purchase" in events:
+                    commands.append(call("/buy"))
+                self.assertEqual(api.sendchat.call_args_list, commands)
                 if events[-1] in ("drive_style", "resumed"):
                     self.assertEqual(api.getbotvehicle(), dict(vehicle_id=17, seat_id=0))
                     self.assertEqual(api.getbotsyncstate(), "vehicle")
@@ -443,9 +386,11 @@ class StorySequence(unittest.TestCase):
                 callbacks["on_race_checkpoint"](api,0,(2752,-2420,21),(2755,-2418,21),2)
             return True
         arrived_at = scans_at_door = None
-        def counter(key):
-            if key == 93:
-                events.append("exit_pickup")
+        def pickup(key):
+            self.assertEqual(key, 93)
+            events.append("exit_pickup")
+        def counter(command):
+            if command != "/buy":
                 return
             events.append("counter")
             api.GetDialog.return_value = dict(dialog_id=0, dialog_style=4, dialog_title="{0099FF}Магазин 24/7",
@@ -455,7 +400,11 @@ class StorySequence(unittest.TestCase):
         def buy(**kw):
             events.append("purchase")
             callbacks["on_ui"](api, 39, {"c": 1})
+            hint_times.append(now[0])
             callbacks["on_ui"](api, 87, {"o": 1, "id": 22})
+            if visit == "interrupted":
+                # The next objective can arrive synchronously while the hint is still visible.
+                quest(7)
             return True
         def inventory():
             inventory_times.append(now[0])
@@ -494,7 +443,6 @@ class StorySequence(unittest.TestCase):
                 quest(7)
                 callbacks["on_ui"](api, 87, {"c": 1})
             elif events[-1] == "medkit_use" and api.session.send_json.call_args.args[0] == 33:
-                medkit_times.append(now[0])
                 callbacks["on_ui"](api, 33, {"t": 19} if visit == "direct" else {"c": 1})
                 api.getbothealth.return_value = 100
                 quest(8)
@@ -502,7 +450,7 @@ class StorySequence(unittest.TestCase):
                     i="Вы использовали аптечку. Здоровье пополнено на 60 единиц."))
             elif events[-1] == "medkit_use" and visit == "interrupted" and inventory_times:
                 elapsed = now[0] - inventory_times[0]
-                api.getbottargetposition.return_value = api.getbotposition() if 1 <= elapsed < 2 else None
+                api.getbottargetposition.return_value = api.getbotposition() if 1 <= elapsed < 2.5 else None
             elif events[-1] == "exit_pickup":
                 events.append("outside")
                 api.getbotposition.return_value = (2307.36, -1912.12, 21.85)
@@ -510,8 +458,12 @@ class StorySequence(unittest.TestCase):
                 callbacks["on_interior"](api, 0)
                 callbacks["on_position"](api, *api.getbotposition())
                 callbacks["on_ui"](api, 39, {"c": 1})
-                callbacks["on_ui"](api, 65, phone)
-            elif events[-1] == "outside" and api.send_call_notification_response.call_count == 2:
+                callbacks["on_ui"](api, 65, dict(phone, t=7))
+            elif events[-1] == "outside" and api.session.send_json.call_args.args[0] in (65, 114):
+                replies = sum(c.args[0] == 114 for c in api.session.send_json.call_args_list)
+                if replies < len(second_lines):
+                    callbacks["on_ui"](api, 114, {"o": 1, "t": "Дядя Слава: " + second_lines[replies], "d": 2})
+                    return
                 events.append("second_call")
                 if visit == "direct":
                     quest(9)
@@ -546,25 +498,33 @@ class StorySequence(unittest.TestCase):
                 callbacks["on_ui"](api, 28, {"c":1})
                 callbacks["on_ui"](api, 65, dict(o=1, h="Дядя Слава", b="Ответить", t=2))
             elif events[-1] == "paint":
-                self.assertEqual(api.send_call_notification_response.call_count, 2)
+                self.assertEqual(api.send_call_notification_response.call_count, 1)
                 api.getbotinterior.return_value = 0
                 callbacks["on_interior"](api, 0)
                 api.getbotposition.return_value = tuple(routes()["drive_fuel.vehicle"]["points"][0])
                 events.append("outside_garage")
-            elif events[-1] == "outside_garage" and api.send_call_notification_response.call_count == 3:
+            elif events[-1] == "outside_garage" and api.send_call_notification_response.call_count == 2:
                 events.append("third_call")
                 callbacks["on_ui"](api, 114, {"o":1, "t":"Дядя Слава: Алло! Блин, я же совсем забыл!", "d":2})
             elif events[-1] == "third_call" and api.session.send_json.call_args.args[0] == 114:
-                replies = sum(c.args[0] == 114 for c in api.session.send_json.call_args_list)
+                replies = sum(c.args[0] == 114 for c in api.session.send_json.call_args_list) - len(second_lines)
                 if replies == 3:
                     quest(10)
                 elif replies in (1, 2):
                     text = ("Там в «Ласточке» бензина – что воробей напрыскал.",
                             "Срочно езжай на заправку, а то встанешь посередине дороги!")[replies - 1]
                     callbacks["on_ui"](api, 114, {"o":1, "t":"Дядя Слава: " + text, "d":2})
+        def sent(interface, data, **kw):
+            if kw.get("packet_name") == "interface_medkit_hint_close":
+                hint_times.append(now[0])
+            if interface == 33 and data.get("t") == 19:
+                medkit_times.append(now[0])
+            return True
         if video:
             api.open_inventory.side_effect = inventory
-            api.SendPickup.side_effect = counter
+            api.sendchat.side_effect = counter
+            api.SendPickup.side_effect = pickup
+            api.session.send_json.side_effect = sent
         api.connect.side_effect = spawn
         api.MoveToCoord.side_effect = move
         api.pickup_interact.side_effect = interact
@@ -624,14 +584,14 @@ class StorySequence(unittest.TestCase):
                 if visit in ("missed", "saved"):
                     quest(6)
                 api.getbotposition.return_value = (1545.65, 416.5, 1001.04)
-                api.getbotinterior.return_value = 3
+                api.getbotinterior.return_value = 1
                 api.getall3dtextlabels.return_value = {17: dict(text="Список товаров Введите /buy",
                     attached_player_id=65535, attached_vehicle_id=65535, x=1547.58,y=415.02,z=1001.04)}
                 events.append("inside")
             if arrived_at is not None and visit == "position_first" and now[0] - arrived_at >= 13 and "medkit_buy" not in events:
                 api.sendchat.assert_called_once_with("/e")
                 quest(6)
-            if visit and api.sendchat.call_count > 1:
+            if visit and not video and api.sendchat.call_count > 1:
                 events.append("counter")
                 raise End()
             if now[0] > (200 if video else 195 if visit else 135) + extra_wait:
@@ -686,38 +646,38 @@ class StorySequence(unittest.TestCase):
                 expected.extend(["garage", "palette", "paint", "outside_garage", "third_call", "drive_fuel", "on_road_to_fuel"])
                 self.assertEqual(events, expected, str((details["story_action_status"], details["tutorial_trace"])))
                 self.assertGreaterEqual(driver_times[1] - driver_times[0], 4.53)
-                api.sendchat.assert_called_once_with("/e")
+                self.assertEqual(api.sendchat.call_args_list, [call("/e"), call("/buy")])
                 api.send_notification_response.assert_called_once_with(c=13, notification_type=1, notification_s=3, button=2)
                 self.assertEqual(api.send_call_notification_response.call_args_list,
-                                 [call(notification_type=2, button=1)] * 3)
+                                 [call(notification_type=2, button=1)] * 2)
                 self.assertEqual(api.setbotvehicle.call_args_list, [call(17, seat_id=0), call(0), call(17, seat_id=0)])
                 inventory_requests = [call(33, {"ga": 22, "os": 1, "s": 1, "t": 19}, packet_name="interface_medkit_use")]
                 if visit == "direct":
                     inventory_requests.append(call(33, {"t": 16}, packet_name="interface_inventory_close"))
+                lines = [call(114, {"c": 1}, packet_name="interface_npc_dialog_response")] * 3
                 self.assertEqual(api.session.send_json.call_args_list,
-                    [call(87, {"c": 1}, packet_name=GUIDE_CLOSE_PACKET)] * 3 + inventory_requests + [
+                    [call(87, {"c": 1}, packet_name=GUIDE_CLOSE_PACKET)] * 2 + [
+                    call(87, {"c": 1}, packet_name="interface_medkit_hint_close")] + inventory_requests + [
+                    call(65, {"b": 1, "t": 7}, packet_name="interface_call_notification_response")] + lines + [
                     call(13, {"b": 0, "s": -1, "t": 1}, packet_name="interface_notification_response"),
                     call(28, {"d": "FF000000", "t": 1, "m": 0}, packet_name="interface_tutorial_paint"),
-                    ] + [call(114, {"c": 1}, packet_name="interface_npc_dialog_response")] * 3)
-                self.assertEqual(api.SendPickup.call_args_list, [call(94), call(93)])
-                self.assertEqual(reports[-4:], [(0, door), (1, (1545.65, 416.499, 1001.039)),
-                                                 (1, (1547.72, 414.56, 1001.04)),
-                                                 (1, (1544.19, 416.25, 1001.04))])
+                    ] + lines)
+                api.SendPickup.assert_called_once_with(93)
+                self.assertEqual(reports[-2:], [(0, door), (1, (1545.65, 416.499, 1001.039))])
                 self.assertEqual(api.pickup_interact.call_count, interactions_at_exit[0])
                 self.assertEqual(api.SendDialogResponse.call_args_list, [call(r=1,l=0), call(r=1,l=1)])
                 api.open_inventory.assert_called_once_with()
                 api.send_json.assert_not_called()
                 api.inventory_action.assert_not_called()
-                trace = details["tutorial_trace"]
-                hold = next(i for i, line in enumerate(trace) if "удерживаю слот 1" in line)
-                use = next(i for i, line in enumerate(trace) if "Использование · аптечка" in line)
-                self.assertLess(hold, use)
-                self.assertEqual(sum("удерживаю слот 1" in line for line in trace),
-                                 2 if visit == "interrupted" else 1)
-                self.assertGreaterEqual(medkit_times[0] - inventory_times[0], extra_wait)
-                self.assertGreaterEqual(medkit_times[1] - medkit_times[0], 6)
+                # This simulation advances in 250 ms ticks. Use at the first
+                # stationary tick >= 1.8 s after the interface 33 snapshot.
+                self.assertEqual(hint_times[1] - hint_times[0], 3.0)
+                self.assertGreater(inventory_times[0], hint_times[1])
+                self.assertEqual(len(medkit_times), 2)
+                self.assertEqual(medkit_times[0] - inventory_times[0], 2.5 if visit == "interrupted" else 2.0)
+                self.assertLessEqual(medkit_times[1] - medkit_times[0], 0.5)
                 self.assertIn("HP 50 → 100", details["story_medkit"])
-                self.assertIn("игра подтвердила", details["story_medkit"])
+                self.assertIn("сервер подтвердил лечение", details["story_medkit"])
                 return
             if visit:
                 expected.extend(["exit", "door"])
@@ -730,7 +690,7 @@ class StorySequence(unittest.TestCase):
                 self.assertEqual(reports.count((0, door)), 2 if visit == "missed" else 1)
                 self.assertEqual(api.pickup_interact.call_count, interactions_at_exit[0])
                 self.assertEqual(api.sendchat.call_args_list, [call("/e"), call("/buy")])
-                self.assertEqual(api.getbotposition(), (1547.72, 414.56, 1001.04))
+                self.assertEqual(api.getbotposition(), (1546.33, 415.64, 1001.04))
                 self.assertTrue(details["story_shop"]["inside"])
                 return
         self.assertEqual(details["kiosk_version"], 4)

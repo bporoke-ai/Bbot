@@ -1,10 +1,8 @@
 import unittest
-from unittest.mock import patch
 from story_actions import StoryActions, fuel_quote, named_inventory_item, dialog_choice
 from story_guard import StoryGuard, MILESTONES
 
 class API:
-    INVENTORY_ITEM_ACTIONS = {19: "use_item"}
     def __init__(self): self.calls = []
     def open_inventory(self): self.calls.append(("open",)); return True
     def inventory_action(self, item, action, position):
@@ -14,18 +12,21 @@ class API:
         self.calls.append(("fuel",grade,liters,total)); return True
 
 class ExtraActionsTests(unittest.TestCase):
-    def test_medkit_from_named_record(self):
-        api=API(); a=StoryActions()
-        items=[{"name":"Аптечка","ga":123,"s":4}]
-        with patch("time.monotonic", return_value=0) as clock:
-            for clock.return_value in (0, 2, 4, 5):
-                a.tick_inventory(api, "medkit_use", items, True)
-        self.assertEqual(api.calls,[("item",123,19,4)])
+    def test_generic_inventory_never_handles_medkit_even_with_old_config(self):
+        api = API()
+        actions = StoryActions({"medkit": {"id": 123, "id_key": "ga", "slot_key": "s"}})
+        actions.tick_inventory(api, "medkit_use", None, False)
+        for items in ([{"name": "Аптечка", "ga": 123, "s": 4}], [22, 1, 4, 0, 0]):
+            actions.tick_inventory(api, "medkit_use", items, True)
+        self.assertEqual(api.calls, [])
+        self.assertIsNone(dialog_choice("medkit_buy", dict(dialog_id=5, dialog_style=2,
+            dialog_title="Магазин 24/7", dialog_button1="Купить", dialog_info="Аптечка 300 руб")))
+
     def test_ambiguous_or_conflicting_item(self):
-        item={"name":"Аптечка","ga":123,"s":4}
-        self.assertIsNone(named_inventory_item([item,item],"аптечка",None))
-        self.assertIsNone(named_inventory_item([dict(item,id=124)],"аптечка",None))
-        self.assertIsNone(named_inventory_item([{"ga":123,"s":4}],"аптечка",None))
+        item={"name":"Ремонтный набор","ga":123,"s":4}
+        self.assertIsNone(named_inventory_item([item,item],"ремонтный набор",None))
+        self.assertIsNone(named_inventory_item([dict(item,id=124)],"ремонтный набор",None))
+        self.assertIsNone(named_inventory_item([{"ga":123,"s":4}],"ремонтный набор",None))
     def test_optional_items_only_on_matching_stage(self):
         api=API(); a=StoryActions()
         items=[{"name":"Ремонтный набор","ga":9,"s":3}]

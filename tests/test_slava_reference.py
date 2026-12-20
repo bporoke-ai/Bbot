@@ -5,7 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import rakbot
-from story_actions import StoryActions, foreman_answer, fuel_quote, packed_medkit
+from story_actions import StoryActions, foreman_answer, fuel_quote
 from story_gps import GPSFeed, LiveGPSDriver
 from story_guard import MILESTONES, StoryGuard
 from story_interfaces import StoryMenus
@@ -13,14 +13,13 @@ from story_kiosk import KioskRun, food_choice
 from story_log import format_story_log, receipt_lines
 from story_progress import StoryProgress, mine_range, recommended_fuel
 from story_routes import RecordedRoute, routes
-from story_shop import MEDKIT_COUNTER, SHOP_EXIT, shop_marker
+from story_shop import SHOP_COUNTER, SHOP_EXIT, shop_marker
 from story_styling import GARAGE, garage_marker
 from story_transport import StoryTransport
 
 IDS = SimpleNamespace(NOTIFICATION=13, CALL_NOTIFICATION=65, DIALOG_NPC=114,
                       INVENTORY=33, REWARD=74, CASES=73, SHOP_FOOD=3)
 PHONE = dict(o=1, t=7, h="Дядя Слава", b="Ответить")
-INVENTORY = dict(o=1, i=0, it=[55, 1, 9, 0, 0, 22, 1, 0, 0, 0])
 
 
 class Replay(unittest.TestCase):
@@ -36,7 +35,7 @@ class Replay(unittest.TestCase):
         self.api.getbotsyncstate.return_value = "onfoot"
         self.api.getbottargetposition.return_value = None
         self.api.getbotinterior.return_value = 1
-        self.api.getbotposition.return_value = MEDKIT_COUNTER
+        self.api.getbotposition.return_value = SHOP_COUNTER
         self.api.getallpickups.return_value = {}
         self.menus = StoryMenus()
         self.actions = StoryActions.load(levelup_story=True)
@@ -52,115 +51,11 @@ class Replay(unittest.TestCase):
         prompt.send(self.api)
         self.menus.sent_prompt(prompt)
 
-    def medkit_tick(self):
-        menu = self.menus
-        items, token = menu.inventory, menu.personal_window
-        self.actions.tick_inventory(self.api, menu.stage, items, menu.inventory_open,
-                                    personal_window=token, current=lambda: menu.inventory is items
-                                    and menu.personal_window is token and menu.stage == "medkit_use")
-
-    def treat(self):
-        self.menus.enter("medkit_use")
-        self.receive(33, INVENTORY)
-        self.medkit_tick()
-        self.clock.return_value = 1.8
-        self.medkit_tick()
-        self.receive(33, {"t": 19})
-        self.menus.enter("exit_shop")
-        return self.actions.medkit
-
-    @unittest.skipUnless((rakbot.ENGINE / "bot.py").is_file(), "requires cached PyRakBR")
-    def test_native_medkit_uses_live_zero_slot_once_with_pinned_api(self):
-        with patch.object(sys, "path", [str(rakbot.ENGINE), *sys.path]), patch.dict(sys.modules):
-            from samp.api import BotAPI
-            session = self.api.session
-            session.players.bot.health = 40
-            self.api = BotAPI(session)
-            self.menus.enter("medkit_use")
-            self.receive(33, INVENTORY)
-            self.medkit_tick()
-            self.clock.return_value = 1.79
-            self.medkit_tick()
-            session.send_json.assert_not_called()
-            self.clock.return_value = 1.8
-            self.medkit_tick()
-            self.medkit_tick()
-            self.assertEqual(self.actions.medkit.before, 40)
-            self.assertFalse(self.actions.medkit.notice)
-            self.receive(33, dict(t=19))
-            self.menus.enter("exit_shop")
-            with patch.object(self.api, "getbotsyncstate", return_value="onfoot"), \
-                    patch.object(self.api, "getbotinterior", return_value=1):
-                for _ in range(2):
-                    self.actions.medkit.close_inventory(self.api, self.menus, lambda: True)
-            self.assertEqual(session.send_json.call_args_list, [
-                call(33, {"ga": 22, "os": 0, "s": 0, "t": 19}, packet_name="interface_medkit_use"),
-                call(33, {"t": 16}, packet_name="interface_inventory_close")])
-
-    def test_medkit_cannot_close_trade_or_reopened_inventory(self):
-        use = self.treat()
-        self.assertTrue(use.needs_close(self.menus))
-        use.close_inventory(self.api, self.menus, lambda: False)
-        for event in (dict(o=1, i=2), dict(t=17), dict(c=1), INVENTORY):
-            self.receive(33, event)
-            self.assertFalse(use.needs_close(self.menus))
-            use.close_inventory(self.api, self.menus, lambda: True)
-        self.api.session.send_json.assert_called_once()
-        self.assertTrue(use.waiting_to_close(self.menus))
-        self.receive(33, dict(t=16))
-        self.assertFalse(use.waiting_to_close(self.menus))
-
-    def test_failed_close_blocks_walking_without_retry_until_user_closes_window(self):
-        use = self.treat()
-        self.api.session.send_json.return_value = False
-        for _ in range(2):
-            use.close_inventory(self.api, self.menus, lambda: True)
-        self.assertTrue(use.waiting_to_close(self.menus))
-        self.assertTrue(use.close_failed)
-        self.assertEqual(self.api.session.send_json.call_count, 2)
-        self.receive(33, dict(c=1))
-        self.assertFalse(use.waiting_to_close(self.menus))
-
-    def test_bad_slots_change_and_movement_during_last_check(self):
-        for record in ([22, 1, 256, 0, 0], [22, 1, -1, 0, 0], [22, 0, 1, 0, 0],
-                       [22, 1, False, 0, 0], [22, 1, 4, 0, 0, 5, 1, 4, 0, 0]):
-            self.assertIsNone(packed_medkit(record))
-        self.menus.enter("medkit_use")
-        self.receive(33, INVENTORY)
-        self.medkit_tick()
-        self.clock.return_value = 2
-        self.receive(33, dict(INVENTORY, it=[22, 1, 2, 0, 0]))
-        self.medkit_tick()
-        self.clock.return_value = 4
-        self.api.getbothealth.side_effect = lambda: self.receive(33, {"t": 17})
-        self.medkit_tick()
-        self.api.session.send_json.assert_not_called()
-        self.assertIsNone(self.actions.medkit_press)
-
-    def test_rejected_use_is_never_repeated_or_marked_confirmed(self):
-        self.api.session.send_json.return_value = False
-        self.menus.enter("medkit_use")
-        self.receive(33, INVENTORY)
-        for t in (0, 2, 10, 20):
+    def test_second_counter_requires_a_live_sign_or_pickup(self):
+        for t in (0, 2.99, 3, 8):
             self.clock.return_value = t
-            self.medkit_tick()
-        self.assertIsNone(self.actions.medkit)
-        self.api.session.send_json.assert_called_once()
-
-    def test_counter_command_fallback_after_three_seconds_only_at_first_shop(self):
-        for stage in ("medkit_buy", "repair_buy"):
-            self.api.sendchat.reset_mock()
-            for t in (0, 2.99):
-                self.clock.return_value = t
-                self.actions.tick_shop(self.api, stage, [], MEDKIT_COUNTER, True)
-                self.api.sendchat.assert_not_called()
-            for t in (3, 8):
-                self.clock.return_value = t
-                self.actions.tick_shop(self.api, stage, [], MEDKIT_COUNTER, True)
-            if stage == "medkit_buy":
-                self.api.sendchat.assert_called_once_with("/buy")
-            else:
-                self.api.sendchat.assert_not_called()
+            self.actions.tick_shop(self.api, "repair_buy", [], SHOP_COUNTER, True)
+        self.api.sendchat.assert_not_called()
 
     def test_exit_retry_refreshes_pickup_and_is_bounded(self):
         self.api.getbotposition.return_value = SHOP_EXIT
@@ -168,13 +63,12 @@ class Replay(unittest.TestCase):
         for t, ids in ((0, [10]), (1.19, [11]), (1.2, [11, 12]), (1.3, [12]), (5, [13])):
             self.clock.return_value = t
             self.api.getallpickups.return_value = {k: row for k in ids}
-            self.actions.tick_shop_exit(self.api, "exit_shop")
+            self.actions.tick_shop_exit(self.api, "exit_second_shop")
         self.assertEqual(self.api.SendPickup.call_args_list, [call(10), call(12)])
 
     def test_guide_timer_survives_only_expected_task_change(self):
-        for first, second, hint, delay in (("medkit_buy", "medkit_use", 22, 2.9),
-                                            ("drive_fuel", "refuel", 2, 3),
-                                            ("repair_buy", "exit_second_shop", 24, 3)):
+        for first, second, hint, delay in (("drive_fuel", "refuel", 2, 3),
+                                           ("repair_buy", "exit_second_shop", 24, 3)):
             self.clock.return_value = 0
             self.menus.enter(first)
             self.receive(87, dict(o=1, id=hint))
@@ -374,7 +268,7 @@ class Replay(unittest.TestCase):
         api.MoveToCoord.return_value = 51
         marker = (GARAGE[0] + 3, GARAGE[1], GARAGE[2])
         self.assertIsNone(garage_marker({1: marker, 2: GARAGE}))
-        self.assertEqual(garage_marker({1: marker, 2: MEDKIT_COUNTER}), marker)
+        self.assertEqual(garage_marker({1: marker, 2: SHOP_COUNTER}), marker)
         route.tick(api, "drive_style", True, (17, 1))
         api.MoveToCoord.assert_not_called()
         route.tick(api, "drive_style", True, (17, 1), vehicle_target=marker)
@@ -391,7 +285,7 @@ class Replay(unittest.TestCase):
         self.assertFalse(self.menus.dialog_ready(self.api, dict(d, dialog_id=1)))
         self.api.getbotposition.return_value = GARAGE
         self.assertFalse(self.menus.dialog_ready(self.api, d))
-        self.api.getbotposition.return_value = MEDKIT_COUNTER
+        self.api.getbotposition.return_value = SHOP_COUNTER
         self.assertTrue(self.menus.dialog_ready(self.api, d))
         self.menus.hide()
         self.clock.return_value = 30.1
@@ -607,7 +501,7 @@ class Replay(unittest.TestCase):
                 call(114, {"c": 1}, packet_name="interface_npc_dialog_response")])
 
     def test_call_close_during_response_keeps_next_line_but_never_leaks_to_another_quest(self):
-        self.menus.enter("exit_shop")
+        self.menus.enter("enter_style_car")
         self.receive(65, PHONE)
         prompt = self.menus.next_prompt(0)
         self.menus.reserve_prompt(prompt)

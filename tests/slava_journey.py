@@ -16,9 +16,9 @@ def continue_to_gift(test, api, callbacks):
     api.SendPickup.reset_mock(side_effect=True)
     api.pickup_interact.reset_mock(side_effect=True)
     api.setbotvehicle.reset_mock(side_effect=True)
-    api.sendchat.reset_mock()
+    api.sendchat.reset_mock(side_effect=True)
     api.send_call_notification_response.reset_mock()
-    api.session.send_json.reset_mock()
+    api.session.send_json.reset_mock(side_effect=True)
     api.getbothealth.return_value = 100
 
     def emit(name, *args):

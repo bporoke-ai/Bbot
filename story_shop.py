@@ -8,9 +8,9 @@ from story_routes import DOOR_TOLERANCE, routes
 
 SHOP_STAGES = {"drive_shop": "drive_shop", "medkit_buy": "drive_shop",
                "enter_shop": "enter_shop", "repair_buy": "enter_shop"}
-MEDKIT_COUNTER = (1547.13, 414.24, 1001.04)
+SHOP_COUNTER = (1547.13, 414.24, 1001.04)
 SHOP_EXIT = (1544.05, 416.30, 1001.04)
-SHOP_EXITS = {"exit_shop", "exit_second_shop"}
+SHOP_EXITS = {"exit_second_shop"}
 ENTRY_WAIT = 10
 
 
@@ -36,7 +36,7 @@ def shop_marker(feed):
 
 def shop_pickup(api, pos, *, leaving=False):
     """Identify only the current task's streamed pickup, never a captured ID."""
-    anchor, model = (SHOP_EXIT, 19132) if leaving else (MEDKIT_COUNTER, 1314)
+    anchor, model = (SHOP_EXIT, 19132) if leaving else (SHOP_COUNTER, 1314)
     if not point(pos) or math.dist(pos, anchor) > 1.5:
         return None
     pickups = api.getallpickups()

@@ -17,8 +17,8 @@ def garage_marker(icons):
 
 LINES = {
     "drive_shop": ("аккуратней там за рулем",),
-    "exit_shop": ("алло! ну что там, жить будешь?", "слушай, раз уж я тебе свою",
-                  "сгоняй в сервис и освежи ей краску"),
+    "enter_style_car": ("алло! ну что там, жить будешь?", "слушай, раз уж я тебе свою",
+                        "сгоняй в сервис и освежи ей краску"),
     "drive_style": ("цвет посолидней подбери", "мокрый асфальт", "у молодежи модный"),
     "after_paint": ("алло! блин, я же совсем забыл!", "там в 'ласточке' бензина", "срочно езжай на заправку"),
     "leave_fuel": ("ну что, на месте? и даже толкать не пришлось", "тогда канистру прикупи",
@@ -26,12 +26,10 @@ LINES = {
     "enter_second_car": ("слушай, а как у тебя с деньгами?", "если хочешь заработать"),
 }
 LATE_CALL_STAGES = {"drive_arzamas", "exit_mine", "enter_return_car"}
-CALL_STAGES = (set(LINES) - {"after_paint"}) | LATE_CALL_STAGES | {"enter_style_car"}
+CALL_STAGES = (set(LINES) - {"after_paint"}) | LATE_CALL_STAGES
 
 
 def line_duration(stage, index, data):
-    if stage == "enter_style_car":
-        stage = "exit_shop"
     lines = LINES.get(stage, ())
     text = task_key(data.get("t"))
     seconds = data.get("d")

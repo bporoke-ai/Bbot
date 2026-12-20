@@ -12,19 +12,12 @@ from story_gps import DRIVE_TASKS, LiveGPSDriver
 from story_mine import MineController
 from story_kiosk import GUIDE_MENU_WAIT, FOOD_GUIDE_ID, HINT_BUTTONS, KIOSK_GUIDE_INTERFACE, PRICE, food_choice, food_dialog_row, hint_button
 from story_interfaces import MenuControls
-from story_shop import MEDKIT_COUNTER, SHOP_EXIT, SHOP_EXITS, shop_pickup
+from story_shop import SHOP_COUNTER, SHOP_EXIT, SHOP_EXITS, shop_pickup
 
-BUY_TASKS = {"medkit_buy": ("аптечка",),
-             "repair_buy": ("ремонтный набор",)}
+BUY_TASKS = {"repair_buy": ("ремонтный набор",)}
 SHOP_TITLE = "магазин 24/7"
-MEDKIT_ID = 22
-MEDKIT_PRICE = 300
 REPAIR_MAX_PRICE = 790
 USE_ITEM = 19
-MEDKIT_USE_DELAY = 1.8  # raksamp/story_medkit.py, from the full interface 33 snapshot
-MEDKIT_HOLD = 2.0
-MEDKIT_MENU_WAIT = 2.0
-MEDKIT_ANIMATION = 6.0
 INVENTORY_WAIT = 10.0
 STAGE_STATUS = {
     "approach": "Ищу Дядю Славу на спавне",
@@ -32,10 +25,8 @@ STAGE_STATUS = {
     "return_first": "Возвращаюсь к Дяде Славе",
     "parking": "Ищу метку парковки",
     "start_engine": "Жду посадки за руль для запуска двигателя",
-    "medkit_buy": "Ищу прилавок с аптечкой в 24/7",
     "repair_buy": "Ищу прилавок с ремонтным набором в 24/7",
     "enter_shop": "Ищу вход в 24/7",
-    "exit_shop": "Ищу выход из магазина",
     "exit_second_shop": "Ищу выход из магазина",
     "drive_style": "Ищу маршрут к стайлинг-центру",
     "refuel": "Жду меню заправки",
@@ -50,22 +41,8 @@ STAGE_STATUS = {
 for car_stage in ("enter_first", "enter_style_car", "enter_second_car", "enter_return_car"):
     STAGE_STATUS[car_stage] = "Нужна посадка в сюжетный автомобиль"
 
-ITEM_TASKS = {"medkit_use": ("medkit", "аптечка"),
-              "canister_use": ("canister_item", "канистра с бензином"),
+ITEM_TASKS = {"canister_use": ("canister_item", "канистра с бензином"),
               "repair_use": ("repair_item", "ремонтный набор")}
-
-
-def packed_medkit(items):
-    """Interface 33 sends five integers per item. Slot is field 3, not the row index."""
-    if not items or len(items) % 5 or any(type(v) is not int for v in items):
-        return None
-    slots = items[2::5]
-    if min(slots) < 0 or max(slots) > 255 or len(set(slots)) != len(slots):
-        return None
-    matches = [i for i in range(0, len(items), 5) if items[i] == MEDKIT_ID]
-    if len(matches) != 1 or items[matches[0] + 1] <= 0:
-        return None
-    return MEDKIT_ID, items[matches[0] + 2]
 
 
 def named_inventory_item(items, name, cfg):
@@ -73,8 +50,6 @@ def named_inventory_item(items, name, cfg):
     or an independently verified item mapping. No icon/slot guessing."""
     if not isinstance(items, list) or not items:
         return None
-    if name == "аптечка" and not isinstance(items[0], dict):
-        return packed_medkit(items)
     mapped = isinstance(cfg, dict) and type(cfg.get("id")) is int
     id_keys = ("ga", "item_id", "id")
     slot_keys = ("s", "position", "slot")
@@ -105,129 +80,6 @@ def named_inventory_item(items, name, cfg):
             return None
         match = ids[0], slots[0]
     return match
-
-
-def read_health(api):
-    """HP is optional telemetry. A missing reading must not trigger another use."""
-    try:
-        hp = api.getbothealth()
-    except (AttributeError, TypeError, ValueError, RuntimeError, OSError):
-        return None
-    return hp if type(hp) in (int, float) and 0 <= hp <= 100 else None
-
-
-class MedkitPress:
-    """Headless client's long press, bound to one personal inventory snapshot.
-
-    PyRakBR exposes item actions, not touch events or a popup notification.
-    Only selecting a menu entry sends an action to the game.
-    """
-    # Only include known context actions with matching PyRakBR names and IDs.
-    # This client does not provide an exchange entry for individual items.
-    entries = ((USE_ITEM, "use_item", "Использовать"), (18, "delete_item", "Удалить"))
-
-    def __init__(self, items, match):
-        self.items = items
-        self.match = match
-        self.started = time.monotonic()
-        self.menu = {}
-        self.menu_opened = None
-        self.status = f"Аптечка · удерживаю слот {match[1]}"
-
-    @classmethod
-    def options(cls, api):
-        actions = getattr(api, "INVENTORY_ITEM_ACTIONS", None)
-        if not isinstance(actions, dict):
-            return {}
-        return {label: code for code, name, label in cls.entries if actions.get(code) == name}
-
-    def select_use(self, api):
-        now = time.monotonic()
-        if now - self.started < MEDKIT_HOLD:
-            return None
-        options = self.options(api)
-        if "Использовать" not in options:
-            self.menu = {}
-            self.menu_opened = None
-            self.status = "Аптечка · в меню Bbot недоступно «Использовать»"
-            return None
-        if options != self.menu:
-            self.menu = options
-            self.menu_opened = now
-            labels = " / ".join(f"«{label}»" for label in options)
-            self.status = f"Аптечка · меню Bbot для слота {self.match[1]} · {labels}"
-            return None
-        if now - self.menu_opened >= MEDKIT_MENU_WAIT:
-            return self.menu["Использовать"]
-
-
-class MedkitUse:
-    """Track the request separately from the game's notice, HP and quest update."""
-    def __init__(self, slot, before, window=None):
-        self.slot = slot
-        self.window = window
-        self.close_sent = False
-        self.close_failed = False
-        self.before = before
-        self.after = None
-        self.requested_at = time.monotonic()
-        self.confirmed_at = None
-        self.notice = False
-        self.advanced = False
-
-    def needs_close(self, menus):
-        return (menus.stage == "exit_shop" and self.window is not None
-                and menus.personal_window is self.window and not self.close_sent)
-
-    def waiting_to_close(self, menus):
-        if menus.stage != "exit_shop" or not menus.inventory_open:
-            return False
-        return self.window is not menus.personal_window or not self.close_sent or self.close_failed
-
-    def close_inventory(self, api, menus, current):
-        """Only close the personal window that supplied this use, once on EXIT."""
-        if (api.getbotsyncstate() != "onfoot" or api.getbotinterior() != 1
-                or not current() or not self.needs_close(menus)):
-            return None
-        self.close_sent = True
-        try:
-            self.close_failed = not api.session.send_json(33, {"t": 16}, packet_name="interface_inventory_close")
-        except Exception:
-            self.close_failed = True
-            raise
-        return ("Инвентарь · движок отклонил закрытие, закройте окно вручную" if self.close_failed
-                else "Инвентарь · после лечения отправлено закрытие")
-
-    def observe(self, api, stage, notice):
-        if stage not in ("medkit_use", "exit_shop"):
-            return None
-        now = time.monotonic()
-        self.notice = self.notice or notice
-        self.advanced = self.advanced or stage == "exit_shop"
-        if self.confirmed_at is None and (self.notice or self.advanced):
-            self.confirmed_at = now
-        if self.confirmed_at is None or now - self.confirmed_at < MEDKIT_ANIMATION:
-            hp = read_health(api)
-            if hp is not None:
-                self.after = hp
-            if self.advanced:
-                return "Аптечка · жду окончания анимации лечения"
-
-    def describe(self):
-        result = [f"Аптечка · слот {self.slot}"]
-        if self.notice:
-            result.append("игра подтвердила применение")
-        if self.advanced:
-            result.append("получено задание на выход")
-        elif time.monotonic() - self.requested_at >= INVENTORY_WAIT:
-            result.append("задание не сменилось, повтор отключён")
-        else:
-            result.append("жду смены задания")
-        if self.before is not None and self.after is not None:
-            result.append(f"HP {self.before:g} → {self.after:g}")
-        if self.close_sent:
-            result.append("закрытие не отправлено" if self.close_failed else "отправлено закрытие инвентаря")
-        return " · ".join(result)
 
 
 def fuel_quote(menu, max_cost):
@@ -300,8 +152,7 @@ def dialog_choice(stage, dialog, food_max_cost=100):
                 if not price:
                     return None
                 cost = int(price[1])
-                if (stage == "medkit_buy" and cost != MEDKIT_PRICE
-                        or stage == "repair_buy" and not 0 < cost <= REPAIR_MAX_PRICE):
+                if not 0 < cost <= REPAIR_MAX_PRICE:
                     return None
                 matches.append(i)
         if len(matches) == 1:
@@ -418,8 +269,6 @@ class StoryActions:
         self.case_requested = False
         self.case_collected = False
         self.inventory_requested_at = None
-        self.medkit_press = None
-        self.medkit = None
         self.disconnected = False
 
     @classmethod
@@ -439,12 +288,10 @@ class StoryActions:
 
     def enter(self, stage):
         if self.stage != stage:
-            self.cancel_medkit_press()
             self.stage = stage
             self.sent = self.sent_by_stage.setdefault(stage, set())
             self.route = None
             self.inventory_requested_at = None
-            self.shop_arrived_at = None
             self.pickup_sent_at = None
             self.status = STAGE_STATUS.get(stage, "Жду метку задания")
             if stage in ("approach", "return_first") and self.order_file is not None:
@@ -452,13 +299,6 @@ class StoryActions:
 
     def disconnect(self):
         self.disconnected = True
-        self.cancel_medkit_press()
-
-    def cancel_medkit_press(self):
-        press = self.medkit_press
-        self.medkit_press = None
-        if press and self.status == press.status:
-            self.status = "Аптечка · выбор отменён"
 
     def _once(self, key, action, label, *, dialog_hint=False):
         if key in self.sent:
@@ -540,7 +380,7 @@ class StoryActions:
         pickup = shop_pickup(api, api.getbotposition(), leaving=leaving)
         if pickup is None:
             return None
-        target = SHOP_EXIT if leaving else MEDKIT_COUNTER
+        target = SHOP_EXIT if leaving else SHOP_COUNTER
         if (not standing_at(api, target, 1.5, inside=True) or self.pending_dialog(api.GetDialog())):
             return None
         label = "Выход из 24/7" if leaving else "Открытие 24/7 у прилавка"
@@ -566,15 +406,13 @@ class StoryActions:
         if ("dialog" in self.sent or "buy_command" in self.sent or api.getbottargetposition() is not None
                 or self.pending_dialog(api.GetDialog())):
             return None
-        at_counter = math.dist(position, MEDKIT_COUNTER) <= 1.5
+        at_counter = math.dist(position, SHOP_COUNTER) <= 1.5
         now = time.monotonic()
         if self.pickup_sent_at is not None and now - self.pickup_sent_at < 3:
             return None
         if at_counter:
-            if not self._shop_position(api, MEDKIT_COUNTER, 1.5):
+            if not self._shop_position(api, SHOP_COUNTER, 1.5):
                 return None
-            if self.shop_arrived_at is None:
-                self.shop_arrived_at = now
             if "shop" not in self.sent:
                 pickup_note = self._shop_pickup(api)
                 if pickup_note or self.pending_dialog(api.GetDialog()):
@@ -583,10 +421,6 @@ class StoryActions:
         counters = [l["position"] for l in labels if isinstance(l, dict)
                     and clean(l.get("text")) in ("список товаров введите /buy", "список товаров введите: /buy")
                     and valid_point(l.get("position")) and math.dist(position, l["position"]) <= 15]
-        if (not counters and stage == "medkit_buy" and at_counter and api.getbotinterior() == 1
-                and now - self.shop_arrived_at >= 3 and standing_at(api, MEDKIT_COUNTER, 1.5, inside=True)):
-            # The recorded first shop sometimes has neither a pickup nor a sign.
-            return self._once("buy_command", lambda: api.sendchat("/buy"), "Открытие магазина 24/7")
         if len(counters) != 1:
             self.status = "24/7 · ищу надпись «Список товаров» с /buy"
             return None
@@ -600,19 +434,15 @@ class StoryActions:
         if self._shop_position(api, (x, y, position[2]), 1.5):
             return self._once("buy_command", lambda: api.sendchat("/buy"), "Открытие магазина 24/7")
 
-    def tick_inventory(self, api, stage, items, inventory_open, *, current=None, personal_window=None):
+    def tick_inventory(self, api, stage, items, inventory_open, *, current=None):
         if self.disconnected or stage not in ITEM_TASKS:
-            self.cancel_medkit_press()
             return None
         self.enter(stage)
         config_key, name = ITEM_TASKS[stage]
         key = "use_" + config_key
         if key in self.sent:
-            if stage == "medkit_use" and self.medkit is not None:
-                self.status = self.medkit.describe()
             return None
         if not inventory_open:
-            self.cancel_medkit_press()
             if "inventory_open" in self.sent:
                 if (self.inventory_requested_at is not None
                         and time.monotonic() - self.inventory_requested_at >= INVENTORY_WAIT):
@@ -628,64 +458,18 @@ class StoryActions:
                 return result
             return self._once("inventory_open", open_once, "Открытие инвентаря")
         if items is None:
-            self.cancel_medkit_press()
             self.status = "Инвентарь · жду актуальный список своих предметов"
             return None
         config = self.config.get(config_key)
         match = named_inventory_item(items, name, config)
         if match is None:
-            self.cancel_medkit_press()
             self.status = "Нет однозначной записи предмета · " + name
             return None
         item_id, slot = match
-        medkit = stage == "medkit_use"
-        native = medkit and personal_window is not None and type(items[0]) is int
-        action = USE_ITEM
-        if medkit:
-            if current and not current():
-                self.cancel_medkit_press()
-                return None
-            press = self.medkit_press
-            # StoryMenus creates a new list on each full inventory open, even
-            # when the same item is still in the same slot after a reopen.
-            if press is None or press.items is not items or press.match != match:
-                self.medkit_press = MedkitPress(items, match)
-                self.status = self.medkit_press.status
-                return self.status
-            if native:
-                if time.monotonic() - press.started < MEDKIT_USE_DELAY:
-                    return None
-            else:
-                action = press.select_use(api)
-                if action is None:
-                    changed = self.status != press.status
-                    self.status = press.status
-                    return self.status if changed else None
-        before = read_health(api) if medkit else None
-        # API reads can dispatch callbacks, including closes and inventory moves.
         if (current and not current()) or self.disconnected or self.stage != stage:
-            self.cancel_medkit_press()
             return None
-        if medkit and (self.medkit_press is not press or (not native and press.options(api) != press.menu)
-                       or named_inventory_item(items, name, config) != match):
-            self.cancel_medkit_press()
-            return None
-        self.medkit_press = None
-
-        def use_once():
-            if native:
-                # Named delivery keeps the same reliable profile as the reference.
-                result = bool(api.session.send_json(33, {"ga": item_id, "os": slot, "s": slot, "t": action},
-                                                    packet_name="interface_medkit_use"))
-            else:
-                args = {"position": slot}
-                if medkit and type(items[0]) is int:
-                    args["old_position"] = slot
-                result = api.inventory_action(item_id, action, **args)
-            if medkit and result is not False:
-                self.medkit = MedkitUse(slot, before, personal_window)
-            return result
-        return self._once(key, use_once, f"Использование · {name}, слот {slot}")
+        return self._once(key, lambda: api.inventory_action(item_id, USE_ITEM, position=slot),
+                          f"Использование · {name}, слот {slot}")
 
     def tick_food(self, api, stage, menu, *, tutorial_tea=False):
         if self.disconnected or stage != "kiosk" or not isinstance(menu, list):

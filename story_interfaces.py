@@ -23,10 +23,8 @@ CALLERS = {
     "дядя михалыч": ("Дяди Михалыча", ("звонок дяди михалыча", "звонок михалыча")),
     "михалыч": ("Михалыча", ("звонок дяди михалыча", "звонок михалыча")),
 }
-MEDKIT_NOTICE = "вы использовали аптечку. здоровье пополнено на 60 единиц"
-STORY_NOTICES = {"цель изменена", "прогресс сохранен", MEDKIT_NOTICE}
+STORY_NOTICES = {"цель изменена", "прогресс сохранен"}
 GUIDE_DELAYS = {
-    ("medkit_buy", "22"): 2.9, ("medkit_use", "22"): 2.9,
     ("drive_fuel", "2"): 3, ("refuel", "2"): 3,
     ("repair_buy", "24"): 3, ("exit_second_shop", "24"): 3,
 }
@@ -72,7 +70,6 @@ class StoryMenus:
     def __init__(self):
         self.stage = None
         self.inventory_open = False
-        self.personal_window = None
         self.progress = StoryProgress()
         self.reset()
 
@@ -92,26 +89,20 @@ class StoryMenus:
         self.cases = []
         self.prizes = []
         self.inventory = None
-        self.medkit_notice = False
         self.shop_progress = False
 
     def enter(self, stage):
         self.hidden_at = None
         self.progress.enter(stage)
         if self.stage != stage:
-            # The car guide is sent just BEFORE the task changes from parking
-            # to boarding. The medkit guide arrives while still on medkit_buy.
+            # The car guide is sent just before the task changes from parking to boarding.
             guide = self.prompts.get("guide")
             boarding = (self.stage, stage) == ("parking", "enter_first")
-            healed = self.stage == "medkit_use" and stage == "exit_shop" and self.medkit_notice
-            if (self.stage, stage) != ("medkit_use", "exit_shop"):
-                self.personal_window = None
             # The fuel GUI and the quest caption can arrive in either order.
             fuel = self.menu if self.stage == "drive_fuel" and stage == "refuel" else None
             source = self.source
             self.reset()
             self.stage = stage
-            self.medkit_notice = healed
             if fuel is not None:
                 self.menu, self.source = dict(fuel), source
             if guide is not None and not guide.sent and (boarding or (stage, guide.values[0]) in GUIDE_DELAYS):
@@ -181,7 +172,7 @@ class StoryMenus:
                     continue
                 if prompt.expires is not None and now > prompt.expires:
                     continue
-                if name == "call" and self.stage in ("exit_shop", "exit_mine") and interior not in (None, 0):
+                if name == "call" and self.stage == "exit_mine" and interior not in (None, 0):
                     continue
                 if name == "call" and self.garage.arrived:
                     if not self.garage.closed or self.garage.failed or interior != 0:
@@ -196,10 +187,6 @@ class StoryMenus:
         text = task_key(data.get("i")).rstrip(".")
         if data.get("o") == 1 and not data.get("c") and not data.get("k"):
             self.progress.notification(data.get("i"))
-        if (self.stage in ("medkit_use", "exit_shop") and data.get("o") == 1
-                and not data.get("c") and data.get("t") == 3 and not data.get("k")
-                and text == MEDKIT_NOTICE):
-            self.medkit_notice = True
         if closed and button is None:
             for key in list(self.prompts):
                 if key.startswith("notice_"):
@@ -220,7 +207,7 @@ class StoryMenus:
                   and data.get("k") == ">>" and text == "двигатель автомобиля выключен")
         info = data.get("t") == 3 and not data.get("k") and text in STORY_NOTICES
         if type(source) is int and (engine or info):
-            if self.stage == "drive_style" and info and text != MEDKIT_NOTICE and source == -1 and button == 0:
+            if self.stage == "drive_style" and info and source == -1 and button == 0:
                 goal = text == "цель изменена"
                 key = "notice_goal" if goal else "notice_progress"
                 self._show(key, "Закрытие подсказки · " + text, source, int(goal))
@@ -327,21 +314,15 @@ class StoryMenus:
         action = data.get("t")
         if data.get("c") == 1 or data.get("open") is False or data.get("o") == 0 or action in (16, 34):
             self.inventory_open = False
-            self.personal_window = None
             self.inventory = None
         elif action == 17 or type(data.get("i", 0)) is not int or data.get("i", 0) != 0:
             self.inventory_open = True
-            self.personal_window = None
             self.inventory = None
         elif data.get("o") == 1:
             self.inventory_open = True
-            # Keep this identity across t=19 and the quest change, but never
-            # close a trade or a different inventory opened after treatment.
-            if self.personal_window is None:
-                self.personal_window = object()
             rows = data.get("it")
             self.inventory = (list(rows) if isinstance(rows, list)
-                              and self.stage in ("medkit_use", "canister_use", "repair_use") else None)
+                              and self.stage in ("canister_use", "repair_use") else None)
         elif "it" in data or (action is not None and action not in (20, 33)):
             self.inventory = None
 

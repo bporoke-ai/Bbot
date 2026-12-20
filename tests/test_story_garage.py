@@ -75,7 +75,7 @@ class GarageTests(unittest.TestCase):
     def test_lines_are_timed_ordered_and_cleared_by_stage_change(self):
         menus = StoryMenus()
         for stage, text in [("drive_shop", "Аккуратней там за рулём"),
-                            ("exit_shop", "Алло! Ну что там, жить будешь?"),
+                            ("enter_style_car", "Алло! Ну что там, жить будешь?"),
                             ("drive_style", "Цвет посолидней подбери")]:
             menus.enter(stage)
             if stage != "drive_style":

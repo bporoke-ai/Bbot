@@ -1,12 +1,10 @@
 import unittest
-from unittest.mock import patch
 from story_actions import StoryActions, RouteRunner, dialog_choice, foreman_answer
 
 def dialog(title, text, b1="Купить", b2="", style=2):
     return {"dialog_id":1, "dialog_title":title, "dialog_info":text,
             "dialog_button1":b1, "dialog_button2":b2, "dialog_style":style}
 class API:
-    INVENTORY_ITEM_ACTIONS = {19: "use_item"}
     def __init__(self):
         self.calls=[]
         self.dialog=None
@@ -23,9 +21,9 @@ class API:
 class ActionsTests(unittest.TestCase):
     def test_store_named_row_and_duplicate_protection(self):
         api=API(); a=StoryActions()
-        api.dialog=dialog("Магазин 24/7","1. Телефон\t2100 руб\n2. Аптечка\t300 руб")
-        self.assertIsNotNone(a.tick_dialog(api,"medkit_buy",api.dialog))
-        a.tick_dialog(api,"medkit_buy",api.dialog)
+        api.dialog=dialog("Магазин 24/7","1. Телефон\t2100 руб\n2. Ремонтный набор\t300 руб")
+        self.assertIsNotNone(a.tick_dialog(api,"repair_buy",api.dialog))
+        a.tick_dialog(api,"repair_buy",api.dialog)
         self.assertEqual(api.calls,[("dialog",{"r":1,"l":1})])
     def test_repair_tabular(self):
         d=dialog("Магазин 24/7","Название\tЦена\n5. Билет\t400\n6. Ремонтный набор\t750",style=5)
@@ -47,10 +45,10 @@ class ActionsTests(unittest.TestCase):
         d=dialog("Покупка канистры","Купить канистру? Сократить поездку?","Да","Нет",0)
         self.assertIsNone(dialog_choice("canister",d))
     def test_unknown_ambiguous_stale(self):
-        d=dialog("Магазин 24/7","1. Аптечка\t300\n2. Аптечка\t400")
-        self.assertIsNone(dialog_choice("medkit_buy",d))
+        d=dialog("Магазин 24/7","1. Ремонтный набор\t300\n2. Ремонтный набор\t400")
+        self.assertIsNone(dialog_choice("repair_buy",d))
         api=API(); a=StoryActions()
-        a.tick_dialog(api,"medkit_buy",dialog("Магазин 24/7","Аптечка"))
+        a.tick_dialog(api,"repair_buy",dialog("Магазин 24/7","Ремонтный набор"))
         self.assertEqual(api.calls,[])
     def test_work_and_foreman(self):
         d=dialog("Работа шахтера","Вы хотите устроиться на работу шахтера?","Да","Нет",0)
@@ -58,15 +56,13 @@ class ActionsTests(unittest.TestCase):
         self.assertEqual(foreman_answer("enter_mine",("Прораб - Кириллыч","Давай я тебе устрою экскурсию?",[{"text":"Да","key":2}])),2)
     def test_inventory_requires_real_mapping(self):
         api=API(); a=StoryActions()
-        a.tick_inventory(api,"medkit_use",[],False)
-        a.tick_inventory(api,"medkit_use",[],False)
-        a.tick_inventory(api,"medkit_use",[{"id":123,"slot":4}],True)
+        a.tick_inventory(api,"canister_use",[],False)
+        a.tick_inventory(api,"canister_use",[],False)
+        a.tick_inventory(api,"canister_use",[{"id":123,"slot":4}],True)
         self.assertEqual(api.calls,[("inventory",)])
-        a=StoryActions({"medkit":{"id":123,"id_key":"id","slot_key":"slot"}})
+        a=StoryActions({"canister_item":{"id":123,"id_key":"id","slot_key":"slot"}})
         items = [{"id":123,"slot":4}]
-        with patch("time.monotonic", return_value=0) as clock:
-            for clock.return_value in (0, 2, 4):
-                a.tick_inventory(api, "medkit_use", items, True)
+        a.tick_inventory(api, "canister_use", items, True)
         self.assertEqual(api.calls[-1],("use",(123,19),{"position":4}))
     def test_cases_never_purchase_when_not_owned(self):
         api=API(); a=StoryActions({"tutorial_case_id":42})
@@ -115,5 +111,5 @@ class ActionsTests(unittest.TestCase):
     def test_disconnect_is_terminal(self):
         api=API(); a=StoryActions()
         a.disconnect()
-        a.tick_inventory(api,"medkit_use",[],False)
+        a.tick_inventory(api,"canister_use",[],False)
         self.assertEqual(api.calls,[])
