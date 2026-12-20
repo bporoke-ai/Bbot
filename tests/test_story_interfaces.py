@@ -6,17 +6,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
-from story_actions import StoryActions, active_dialog, dialog_choice, named_inventory_item
-from story_interfaces import StoryMenus
+from story_actions import StoryActions
 from story_kiosk import COUNTER_ROTATION, GUIDE_CLOSE_PACKET, KioskRun, PATH, START, decode_food_rows, kiosk_target
 from tutorial import slava_map_target, slava_interaction_ready
 from story_log import format_story_log
-from story_guard import MILESTONES, StoryGuard
 from transport_diagnostics import TutorialTransportDiagnostics
-
-
-class Interfaces:
-    SHOP_FOOD, INVENTORY, CASES, REWARD = 3, 33, 73, 74
 
 
 # Synthetic IDs intentionally do not correspond to row numbers.
@@ -59,16 +53,6 @@ class KioskTests(unittest.TestCase):
         self.run_state.receive({"items": [dict(FOOD[0], price=100)]})
         self.tick()
         self.api.setbotfood.assert_called_once_with(21)
-
-    def test_kiosk_start_requires_fresh_task_and_existing_account(self):
-        for existing, first, allowed in ((True, 1, True), (False, 1, False), (True, 4, False)):
-            guard = StoryGuard(allow_kiosk_start=existing)
-            guard.observe(MILESTONES[first]["task"])
-            self.assertEqual(guard.allowed, allowed)
-        guard = StoryGuard(allow_kiosk_start=True)
-        guard.observe("Неизвестное задание")
-        guard.observe(MILESTONES[1]["task"])
-        self.assertFalse(guard.allowed)
 
     def test_no_second_purchase_when_reopening_same_profile(self):
         with TemporaryDirectory() as work:
@@ -550,144 +534,3 @@ class KioskTests(unittest.TestCase):
         self.run_state.receive({"o": 1, "items": FOOD})
         self.tick()
         self.assertEqual([c[0] for c in order.mock_calls], ["trace", "send"])
-
-
-class OtherMenus(unittest.TestCase):
-    def setUp(self):
-        self.api = Mock()
-        self.api.getbottargetposition.return_value = None
-        self.actions = StoryActions()
-        self.menus = StoryMenus()
-        self.buttons = {10: ("Чёрный", True), 20: ("Купить", True), 30: ("Оплатить", True),
-                        40: ("Ударить", True)}
-        self.api.gettextdraw.side_effect = lambda i: dict(text=self.buttons[i][0], selectable=self.buttons[i][1])
-
-    def feed(self, stage, data):
-        self.menus.enter(stage)
-        self.menus.receive(999, data, Interfaces)
-        return self.menus.controls(self.api, self.menus.menu, self.buttons)
-
-    def test_no_phantom_dialog_and_no_stale_answer(self):
-        self.assertFalse(active_dialog(dict(dialog("", "", "", 0), dialog_id=0)))
-        self.assertTrue(active_dialog(dict(dialog("Другое", "", "", 0), dialog_id=0)))
-        d = dialog("Магазин 24/7", "1. Аптечка\t300 руб")
-        self.api.GetDialog.return_value = d
-        self.actions.tick_dialog(self.api, "medkit_buy", d)
-        self.assertFalse(self.actions.pending_dialog(d))
-        self.assertTrue(self.actions.pending_dialog(dict(d, updated_at=2)))
-
-    def test_shop_only_at_named_counter(self):
-        self.api.getbotsyncstate.return_value = "onfoot"
-        self.api.getbotinterior.return_value = 1
-        self.api.session.connected = self.api.session.sync.enabled = True
-        self.api.session.players.bot.frozen = False
-        label = dict(text="Список\nтоваров\n{00FFFF}Введите /buy", position=(5, 5, 1))
-        for pos in [(0, 0, 0), (5, 5, 0), (5, 5, 0)]:
-            self.api.getbotposition.return_value = pos
-            self.actions.tick_shop(self.api, "medkit_buy", [label], pos, True)
-        self.api.MoveToCoord.assert_called_once()
-        self.api.session.sync.send_player_sync.assert_called_once_with()
-        self.api.sendchat.assert_called_once_with("/buy")
-
-    def test_inventory_quantity_and_no_ambiguous_slot(self):
-        item = {"name": "Аптечка (1 ед.)", "ga": 55, "s": 2}
-        self.assertEqual(named_inventory_item([item], "аптечка", None), (55, 2))
-        self.assertIsNone(named_inventory_item([item, item], "аптечка", None))
-
-    def test_shop_and_case_do_not_accept_premium_currency(self):
-        d = dialog("Магазин 24/7", "6. Ремонтный набор\t799 BC")
-        self.assertIsNone(dialog_choice("repair_buy", d))
-        self.actions.tick_case(self.api, "gift", [dict(case_id=89, count=1, name="Кейс Бомжа", price=100)], [])
-        self.api.CaseOpen.assert_not_called()
-
-    def test_two_reward_dialogs_are_independent(self):
-        for info in ("Вы получили награду за прохождение этапа обучения: Кейс «Бомжа»",
-                     "Вы получили награду за прохождение обучения: 20.000 рублей"):
-            d = dialog("Награда", info, "Отлично", 0)
-            self.api.GetDialog.return_value = d
-            self.actions.tick_dialog(self.api, "gift", d)
-        self.assertEqual(self.api.SendDialogResponse.call_count, 2)
-
-    def test_only_named_owned_case_once_and_collect_once(self):
-        self.menus.enter("gift")
-        self.menus.receive(73, {"t": 1, "cc": [{"id": 13, "cot": 1, "n": "Кейс Бомжа"}]}, Interfaces)
-        for prizes in ([], [], [18], [18]):
-            self.actions.tick_case(self.api, "gift", self.menus.cases, prizes)
-        self.api.CaseOpen.assert_called_once_with(13, skip_animation=False)
-        self.api.CaseCollectReward.assert_called_once_with([18])
-
-    def test_claim_only_exact_owned_reward(self):
-        rewards = [dict(id=13, name='Кейс "Бомжа"'), dict(id=14, name="Другой приз")]
-        self.api.get_rewards.return_value = rewards
-        for _ in range(2):
-            self.actions.tick_reward(self.api, "gift", rewards)
-        self.api.take_reward.assert_called_once_with(reward_id=13)
-
-    def test_free_black_then_purchase_after_refresh(self):
-        color = dict(rgb=[0, 0, 0], price=0, id=1, textdraw_id=10)
-        api = self.feed("drive_style", dict(o=1, title="Стайлинг центр", colors=[color],
-                                           currency="RUB_GAME", buy=dict(textdraw_id=20)))
-        self.actions.tick_styling(api, "drive_style", self.menus.menu, True)
-        api = self.feed("drive_style", dict(selected_id=1, total=0))
-        self.actions.tick_styling(api, "drive_style", self.menus.menu, True)
-        self.assertEqual([c.args[0] for c in self.api.sendClickTextdraw.call_args_list], [10, 20])
-
-    def test_fuel_requires_live_total_and_current_control(self):
-        api = self.feed("refuel", dict(o=1, title="Заправка", currency="RUB_GAME", recommended=95,
-                                       selected=95, liters=112, unit_price=25, total=2800, pay=dict(textdraw_id=30)))
-        old = self.menus.menu
-        new = self.feed("refuel", dict(liters=111))
-        self.actions.tick_fuel(api, "refuel", old, True)
-        self.actions.tick_fuel(new, "refuel", self.menus.menu, True)
-        self.api.sendClickTextdraw.assert_not_called()
-        new = self.feed("refuel", dict(total=2775))
-        self.actions.tick_fuel(new, "refuel", self.menus.menu, True)
-        self.api.sendClickTextdraw.assert_called_once_with(30)
-
-    def test_close_and_task_change_expire_menus(self):
-        self.feed("refuel", dict(o=1, title="Заправка"))
-        self.feed("refuel", dict(c=1))
-        self.assertIsNone(self.menus.menu)
-        self.feed("drive_style", dict(o=1, title="Стайлинг центр"))
-        self.menus.enter("refuel")
-        self.assertIsNone(self.menus.menu)
-
-    def test_fuel_menu_before_task_preserved_until_close_or_replacement(self):
-        offer = dict(title="Заправка", open=True, currency="RUB_GAME", recommended=95,
-                     selected=95, liters=112, unit_price=25, total=2800, pay=dict(textdraw_id=30))
-        for update in ({"c": 1}, {"menu": {"open": False}}, {"menu": {"open": True, "title": "АЗС"}},
-                       {"liters": 111}, {"premium": True}, {"currency": "BC"}, {"menu": None}):
-            self.feed("drive_fuel", {"menu": offer})
-            self.feed("drive_fuel", update)
-            self.menus.enter("refuel")
-            menu = self.menus.menu
-            controls = self.menus.controls(self.api, menu, self.buttons)
-            self.actions.tick_fuel(controls, "refuel", menu, True)
-            self.api.sendClickTextdraw.assert_not_called()
-        old = self.feed("drive_fuel", {"menu": offer})
-        self.actions.tick_fuel(old, "drive_fuel", self.menus.menu, True)
-        self.menus.enter("refuel")
-        self.assertFalse(old.current())
-        self.api.sendClickTextdraw.assert_not_called()
-        controls = self.menus.controls(self.api, self.menus.menu, self.buttons)
-        for _ in range(2):
-            self.actions.tick_fuel(controls, "refuel", self.menus.menu, True)
-        self.api.sendClickTextdraw.assert_called_once_with(30)
-
-    def test_mine_progress_and_one_live_click_per_round(self):
-        d = dialog("Работа шахтера", "Вы хотите устроиться на работу шахтера?", "Да", 0)
-        d["dialog_button2"] = "Нет"
-        self.api.GetDialog.return_value = d
-        self.actions.tick_dialog(self.api, "uniform", d)
-        api = self.feed("uniform", dict(o=1, title="Раскопка руды", progress=45))
-        self.actions.tick_mine(api, "uniform", [], (0, 0, 0), False)
-        self.assertIn("45%", self.actions.status)
-        api = self.feed("uniform", dict(phase="timing", round_id=1, green_start=.4, green_end=.6,
-                                       pointer=.5, press=dict(textdraw_id=40)))
-        for _ in range(2):
-            self.actions.tick_mine(api, "uniform", [], (0, 0, 0), False)
-        self.api.sendClickTextdraw.assert_called_once_with(40)
-
-
-if __name__ == "__main__":
-    unittest.main()

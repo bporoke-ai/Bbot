@@ -22,7 +22,7 @@ from resources import MIB, memory_budget, launch_headroom
 from proxy_transport import parse_proxy
 from game_interaction import format_interaction_reply
 from rpc_analysis import format_analysis
-from story_log import story_infos, format_story_log
+from story_log import format_story_log, story_action, story_infos, story_observations
 
 
 def allowed(update):
@@ -434,7 +434,7 @@ async def show_settings(update, context, toggle=False, tutorial_toggle=False):
     if enabled and not proxy_configured():
         message += "\nАдрес прокси отсутствует или имеет неверный формат."
     message += "\nАдрес: " + ("сохранён" if proxy_configured() else "не задан")
-    message += "\nДядя Слава (только Авто): " + ("включён — подходы и диалоги, сложные этапы вручную" if tutorial else "выключен — пропуск обучения")
+    message += "\nДядя Слава (только Авто): " + ("включён — сюжет с маршрутами, звонками и заданиями" if tutorial else "выключен — пропуск обучения")
     message += "\nИзменение применяется к следующему запуску, текущие подключения не меняются."
     markup = keyboard([
         [("Прокси: " + ("🟢 ВКЛ" if enabled else "⚪ ВЫКЛ"), "settings:proxy")],
@@ -451,7 +451,7 @@ def menu():
         [("👤 Существующий аккаунт", "mode:existing")],
         [("🤖 Авто", "mode:auto"), ("🧪 CBT-2", "mode:cbt2")],
         [("📝 Регистрация в JSON", "mode:register"), ("📄 accounts.json", "reg:file")],
-        [("⬆️ Level UP", "mode:levelup")],
+        [("⬆️ Level UP", "mode:levelup"), ("🧪 Тесты", "tests")],
         [("📊 Статус", "status"), ("⏹ Остановить всех", "stop")],
         [("📈 Ресурсы хостинга", "resources"), ("⚙️ Настройки", "settings")],
     ])
@@ -912,6 +912,214 @@ def parse_endpoint(value):
     return str(ip), int(port)
 
 
+SLAVA_CASE_EVENTS = ("story_case_menu", "story_case_result", "story_reward_list")
+
+
+def slava_diagnostics(current):
+    """Keep the test report small and omit account, chat, raw UI and transport logs."""
+    data = {k: current[k] for k in ("state", "in_world", "tutorial_task", "last_tutorial_task", "tutorial", "frozen",
+                                    "checkpoint", "race_checkpoint") if k in current}
+    gift = current.get("tutorial_gift")
+    work = current.get("tutorial_work")
+    if isinstance(work, dict) and work:
+        counts = ("recommended_octane", "fuel_liters", "fuel_cost", "mine_start", "mine_target",
+                  "mine_scale", "ore_delivered_kg", "shift_ore_kg", "shift_rubles")
+        flags = ("fuel_next_task", "fuel_canister_requested", "canister_next_task", "shop_repair_requested",
+                 "repair_next_task", "mine_job_requested", "mine_end_requested", "ore_task_seen")
+        data["tutorial_work"] = {k: work[k] for k in counts
+                                 if type(work.get(k)) is int and 0 <= work[k] < 10**8}
+        data["tutorial_work"].update({k: True for k in flags if work.get(k) is True})
+    if isinstance(gift, dict) and gift.get("stage") in ("prompt", "menu", "preview", "notified"):
+        data["tutorial_gift"] = {"stage": gift["stage"]}
+        if gift["stage"] == "notified":
+            for field in ("rubles", "xp", "level"):
+                if type(gift.get(field)) is int and 0 <= gift[field] < 10**10:
+                    data["tutorial_gift"][field] = gift[field]
+    failure = current.get("failure")
+    if isinstance(failure, dict) and failure.get("code") in LEVELUP_FAILED + ("server_loading",):
+        data["failure"] = {"code": failure["code"]}
+        stage = failure.get("stage")
+        if isinstance(stage, str) and re.fullmatch(r"[a-zA-Z_][a-zA-Z_0-9]{0,63}", stage):
+            data["failure"]["stage"] = stage
+    character = current.get("character")
+    if isinstance(character, dict):
+        data["character"] = {k: character[k] for k in ("position", "target", "sync", "interior")
+                             if k in character}
+    if current.get("test_timeline"):
+        fields = ("unix_ms", "event", "state", "vehicle_id", "dispatched", "error", "sent",
+                  "markers", "vehicles", "candidates", "count", "path", "index")
+        story = [row for row in current["test_timeline"] if isinstance(row, dict)
+                 and str(row.get("event", "")).startswith(("car_", "shop_", "styling_", "route_", "story_"))]
+        data["case_events"] = sorted({row["event"] for row in story if row["event"] in SLAVA_CASE_EVENTS})
+        data["test_timeline"] = [{k: row[k] for k in fields if k in row} for row in story[-12:]]
+    return data
+
+
+async def run_slava_test(shared, chat, ip, port, nick):
+    snapshots = []
+    last_task = last_stage = None
+    entered_world = False
+    last_failure = None
+    observed = set()
+    gift = {}
+    work = {}
+    result = "timeout"
+    entry = None
+    started = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    def capture():
+        nonlocal last_task, last_stage, entered_world, last_failure, gift
+        if entry is not None:
+            current = slava_diagnostics(read_status(entry) or {})
+            if current.get("in_world") is True:
+                entered_world = True
+                last_failure = None
+            if current.get("failure"):
+                last_failure = current["failure"]
+            observed.update(current.get("case_events", ()))
+            if current.get("tutorial_work"):
+                work.clear()
+                work.update(current["tutorial_work"])
+            if current.get("tutorial_gift"):
+                gift = current["tutorial_gift"]
+            task = current.get("tutorial_task") or current.get("last_tutorial_task")
+            if task:
+                last_task = task
+            if (last_task and current.get("tutorial") not in (None, "waiting_quest")):
+                last_stage = current["tutorial"]
+            if current and (not snapshots or snapshots[-1]["status"] != current):
+                snapshots.append({"utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                                  "status": current})
+                if len(snapshots) > 180:
+                    del snapshots[20]
+            return current
+        return {}
+
+    try:
+        snapshot = resource_snapshot(shared)
+        if snapshot is not None and snapshot[-1] == 0:
+            result = "insufficient_memory"
+        elif shared["stop_launch"]:
+            result = "cancelled"
+        else:
+            shared["batch_attempted"] = 1
+            process, status = await asyncio.to_thread(rakbot.launch, ip, port, nick, "auto", None, None, True, tutorial_test=True)
+            entry = {"process": process, "status": status, "nick": nick,
+                     "endpoint": f"{ip}:{port}", "proxy": False,
+                     "mode": "auto", "tutorial_enabled": True}
+            shared["bots"][1] = entry
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + 1200
+            last_progress_at = loop.time()
+            previous_progress = None
+            while True:
+                details = capture()
+                if shared["stop_launch"]:
+                    result = "cancelled"
+                    break
+                if process.poll() is not None:
+                    result = "process_exited"
+                    break
+                stage = details.get("tutorial")
+                if stage in ("walk_failed", "interaction_failed", "parking_interaction_failed",
+                             "engine_start_failed", "shop_drive_failed", "shop_entry_failed", "shop_call_failed",
+                             "shop_med_failed", "styling_failed", "route_failed", "foot_failed", "car_entry_failed",
+                             "car_walk_failed", "car_hint_failed", "story_call_failed", "story_hint_failed",
+                             "route_transfer_timeout"):
+                    result = stage
+                    break
+                if (details.get("tutorial_gift", {}).get("stage") == "notified"
+                        and {"rubles", "xp", "level"} <= gift.keys()):
+                    result = "gift_notifications_seen"
+                    break
+                character = details.get("character") or {}
+                position = character.get("position")
+                rounded = tuple(round(v, 1) for v in position) if isinstance(position, (list, tuple)) and len(position) == 3 and all(type(v) in (int, float) and math.isfinite(v) for v in position) else None
+                progress = (details.get("state"), details.get("tutorial_task"), stage,
+                            rounded, character.get("sync"), character.get("interior"), details.get("tutorial_gift"))
+                now = loop.time()
+                if progress != previous_progress:
+                    previous_progress = progress
+                    last_progress_at = now
+                if now >= deadline:
+                    break
+                idle_limit = 75 if details.get("tutorial_task") else 120
+                if now - last_progress_at >= idle_limit:
+                    result = (stage or "waiting_quest") + "_timeout"
+                    break
+                await asyncio.sleep(1)
+    except Exception as exc:
+        result = "error:" + type(exc).__name__
+    finally:
+        if entry is not None:
+            capture()
+            try:
+                await stop_process(entry)
+            except Exception as exc:
+                result += ":stop_error:" + type(exc).__name__
+            capture()
+        if result == "process_exited":
+            if last_failure:
+                result = last_failure["code"]
+            elif snapshots and snapshots[-1]["status"].get("state") in LEVELUP_FAILED:
+                result = snapshots[-1]["status"]["state"]
+        report = {"test": "slava", "last_task": last_task, "last_stage": last_stage,
+                  "entered_world": entered_world, "failure": last_failure,
+                  "case_menu_seen": "story_case_menu" in observed,
+                  "case_result_seen": "story_case_result" in observed,
+                  "reward_list_seen": "story_reward_list" in observed,
+                  "tutorial_gift": gift,
+                  "tutorial_work": work,
+                  "reward_verified": False,
+                  "started_at": started, "finished_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                  "result": result, "snapshots": snapshots}
+        document = io.BytesIO(json.dumps(report, ensure_ascii=False, indent=2).encode("utf-8"))
+        stage = (last_failure or {}).get("stage") or last_stage or "нет данных"
+        world = "подтверждён" if entered_world else "не подтверждён"
+        reward = "Начисление награды не подтверждено."
+        if gift.get("stage") == "notified":
+            notices = [f"{gift[key]} {label}" for key, label in
+                       (("rubles", "руб."), ("level", "ур."), ("xp", "ед. опыта")) if key in gift]
+            reward = "Сервер сообщил о выдаче в «Добычу»."
+            if notices:
+                reward += " Последующие уведомления — " + ", ".join(notices) + "."
+            reward += " Изменение инвентаря не проверено."
+        receipts = []
+        if "fuel_liters" in work and "fuel_cost" in work:
+            receipts.append(f"АЗС — {work['fuel_liters']} л за {work['fuel_cost']} руб.")
+        if "ore_delivered_kg" in work:
+            receipts.append(f"На ленту сдано {work['ore_delivered_kg']} кг")
+        if "shift_rubles" in work:
+            receipts.append(f"По сообщению о смене заработано {work['shift_rubles']} руб.")
+        summary = "".join(line + "\n" for line in receipts)
+        caption = (f"Тест Дяди Славы · {result}\nВход в мир {world}\n"
+                   f"Задание — {str(last_task or 'не получено')[:240]}\n"
+                   f"Этап — {stage}\n{summary}{reward}")
+        await chat.send_document(document=document, filename="slava_test.json", caption=caption)
+
+
+async def begin_slava_test(update, context):
+    if running(context):
+        await show_screen(update, "Сначала остановите запущенные RakBot.", reply_markup=menu())
+        return
+    endpoint = os.environ.get("BOT_TUTORIAL_TEST_ENDPOINT", "").strip()
+    address = parse_endpoint(endpoint)
+    if not address or endpoint != f"{address[0]}:{address[1]}":
+        await show_screen(update, "Для разрешённого теста задайте BOT_TUTORIAL_TEST_ENDPOINT в формате IP:порт "
+                          "в переменных хостинга.", reply_markup=menu())
+        return
+    ip, port = address
+    context.user_data.clear()
+    shared = context.bot_data
+    stop_messages(shared)
+    bots(context).clear()
+    shared.update(batch=secrets.token_hex(4), batch_total=1, batch_attempted=0, stop_launch=False, reg=None, cbt_group=None)
+    nick = rakbot.random_nick(ip, port, set())
+    shared["launch_task"] = asyncio.create_task(run_slava_test(shared, update.effective_chat, ip, port, nick))
+    await show_screen(update, f"Тест запущен: {ip}:{port}, один новый аккаунт, без прокси и автосообщений. "
+                      "После остановки пришлю последнее задание, этап и slava_test.json.", reply_markup=menu())
+
+
 def parse_levelup_accounts(text, limit, default_story=False):
     """Строки «Nick_Surname пароль [| сюжет / без сюжета]». Возвращает (список, ошибка)."""
     accounts, seen = [], set()
@@ -1062,10 +1270,9 @@ def levelup_board(shared, infos, ip, port):
                 nxt = "ждёт мир"
             level = stat_level(details)
             if info.get("story"):
-                text = "сюжет: " + str(details.get("tutorial_task") or "ожидает начало")[:100]
-                text += " [" + str(details.get("spawn_approach") or details.get("story_action_status") or details.get("tutorial") or "ожидание")[:80] + "]"
-            elif details.get("spawn_approach"):
-                text = str(details["spawn_approach"])[:100]
+                task = details.get("tutorial_task") or details.get("last_tutorial_task")
+                text = "сюжет: " + str(task or "ожидает начало")[:100]
+                text += " [" + str(details.get("story_action_status") or details.get("tutorial") or "ожидание")[:80] + "]"
             else:
                 text = f"прогулок {walker.get('walks', 0)}, {nxt}" + (f", ур. {level}" if level else "")
         else:
@@ -1117,9 +1324,7 @@ def levelup_summary(entry, details):
         lines.append("Режим: сюжет Дяди Славы (без автопрогулок и переподключения)")
         lines.extend(tutorial_summary(details, True).splitlines())
         return "\n".join(lines)
-    if details.get("spawn_approach"):
-        lines.append(str(details["spawn_approach"])[:250])
-    elif walker.get("walking"):
+    if walker.get("walking"):
         lines.append("Сейчас: 🚶 идёт (2 сек.)")
     elif walker.get("next_walk_in") is not None:
         left = walker["next_walk_in"]
@@ -1372,51 +1577,18 @@ def world_evidence(details):
 
 
 def tutorial_summary(details, enabled):
-    state = details.get("tutorial")
     task = details.get("tutorial_task")
-    labels = {
-        "waiting_quest": "⏳ Ожидание задания",
-        "start_required": "⛔ Нужен первый этап: подход к Дяде Славе",
-        "waiting_checkpoint": "⏳ Поиск точки задания",
-        "walk_started": "🚶 Движение запрошено",
-        "interaction_requested": "⏳ Взаимодействие передано движку; ждём диалог NPC",
-        "interaction_failed": "⚠️ Ошибка вызова взаимодействия",
-        "npc_answered": "💬 Ответ NPC отправлен",
-        "kiosk_pickup_requested": "⏳ Взаимодействие с киоском; ждём меню еды",
-        "kiosk_pickup_failed": "⚠️ Ошибка взаимодействия с киоском",
-        "kiosk_menu_open": "🍔 Получено меню еды",
-        "walk_failed": "⚠️ Ошибка запуска движения",
-        "manual_stage": "✋ Требуется ручное действие",
-        "skip_attempted": "⏳ Запрошен пропуск обучения",
-        "confirmation_sent": "💬 Подтверждение пропуска отправлено",
-        "confirmation_failed": "⚠️ Ошибка подтверждения пропуска",
-        "skip_error": "⚠️ Ошибка пропуска",
-        "waiting_button": "⏳ Ожидание кнопки пропуска",
-    }
-    character = details.get("character") or {}
-    if details.get("spawn_approach"):
-        action = str(details["spawn_approach"])[:250]
-    elif details.get("story_action_status"):
-        action = str(details["story_action_status"])[:250]
-    elif state == "walk_started":
-        action = ("🚶 Движется к цели" if character.get("target") is not None else
-                  "⏳ Движение остановилось, ждём игровое событие")
-    else:
-        action = labels.get(state, "⏳ Ожидание данных" if enabled else "Автопрохождение выключено")
+    state = details.get("tutorial")
+    action = details.get("story_action_status") or story_action(state, details.get("character"))
     lines = ["📚 Дядя Слава", "Автопрохождение: " + ("включено" if enabled else "выключено")]
     if task:
         lines.append("Задание: " + str(task)[:300])
-    progress = details.get("story_progress") or {}
-    if progress:
-        lines.append(f"Контроль этапов видео: {progress.get('stage', 0)}/{progress.get('total', 0)} (не процент прохождения)")
-        if progress.get("blocked"):
-            lines.append("⛔ " + str(progress["blocked"])[:250])
-        elif progress.get("unmapped"):
-            lines.append("⚠️ Неизвестный этап, автоматические действия приостановлены")
-
-    lines.append("Этап: " + action)
-    if details.get("story_action_status") and details["story_action_status"] != action:
-        lines.append("Действие LevelUP: " + str(details["story_action_status"])[:250])
+    elif enabled and details.get("last_tutorial_task"):
+        lines.append("Последнее задание: " + str(details["last_tutorial_task"])[:300])
+    if enabled or state:
+        lines.append("Этап: " + str(action)[:250])
+    if enabled:
+        lines.extend(story_observations(details))
     trace = details.get("tutorial_trace") or []
     if enabled and trace:
         lines.append("Последнее событие: " + " ".join(str(trace[-1]).split())[:250])
@@ -1976,6 +2148,14 @@ async def button_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     context.args = []
     if action == "menu":
         await start(update, context)
+    elif action == "tests":
+        context.user_data.clear()
+        await show_screen(update, "🧪 Тесты\n\nТест Дяди Славы запускает один новый аккаунт на сервере "
+                          "из BOT_TUTORIAL_TEST_ENDPOINT без прокси. По окончании придёт отчёт slava_test.json.",
+                          reply_markup=keyboard([[("👴 Тест Дяди Славы", "test:slava")],
+                                                 [("↩ Назад", "menu")]]))
+    elif action == "test:slava":
+        await begin_slava_test(update, context)
     elif action == "reg:stop":
         shared = context.bot_data
         reg = shared.get("reg")

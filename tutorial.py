@@ -2,25 +2,21 @@
 import math
 import re
 from story_gps import point as xyz
-from slava_routes import APPROACH_TASK, ARRIVAL
 
 
 def normalize(text):
     return " ".join(re.sub(r"\{[0-9a-fA-F]{6,8}\}", "", str(text or "")).casefold().replace('"', "'").replace("«", "'").replace("»", "'").split())
 
 
-SLAVA_TASKS = {APPROACH_TASK, "вернуться к дяде славе"}
+APPROACH_TASK = "подойти к дяде славе"
+RETURN_TASK = "вернуться к дяде славе"
+SLAVA_TASKS = {APPROACH_TASK, RETURN_TASK}
 KIOSK_TASK = "перекусить в уличном киоске"
+TUTORIAL_HINT_INTERFACE = 87
 WALK_TASKS = SLAVA_TASKS | {
-    KIOSK_TASK,
     "подойти к парковке автомобилей",
     "войти в магазин '24/7'",
     "выйти из магазина '24/7'",
-    "выйти из магазина",
-    "купить аптечку",
-    "купить ремонтный набор",
-    "купить канистру с бензином",
-    "сдайте руду на ленту",
     "войти в шахту",
     "переодеться в рабочую форму",
     "уволиться с работы и сдать форму",
@@ -48,7 +44,8 @@ def walk_target(task, checkpoint, position, sync_state, frozen):
     if not all(type(v) in (float, int) and math.isfinite(v) for v in (*position, *point)):
         return None
     distance = math.dist(position, point)
-    if not 1.0 < distance <= 40 or abs(position[2] - point[2]) > 4:
+    max_distance = 100 if normalize(task) == RETURN_TASK else 40
+    if not 1.0 < distance <= max_distance or abs(position[2] - point[2]) > 4:
         return None
     return point
 
@@ -65,13 +62,13 @@ def slava_positions(labels):
                 yield pos
 
 
-def slava_marker(icons, labels, position=None):
+def slava_marker(icons, labels, position=None, radius=40):
     """Find a unique server marker corroborated by the named NPC's 3D label."""
     matches = list(slava_positions(labels))
     if position is not None:
         if xyz(position) is None:
             return None
-        matches = [point for point in matches if math.dist(position, point) <= 40
+        matches = [point for point in matches if math.dist(position, point) <= radius
                    and abs(position[2] - point[2]) <= 4]
     if len(matches) != 1:
         return None
@@ -94,7 +91,7 @@ def slava_marker(icons, labels, position=None):
 def slava_map_target(task, icons, labels, position, sync_state, frozen):
     if normalize(task) not in SLAVA_TASKS:
         return None
-    match = slava_marker(icons, labels, position)
+    match = slava_marker(icons, labels, position, 100 if normalize(task) == RETURN_TASK else 40)
     if match is None:
         return None
     # Approach the same point used for the interaction radius. A floating
@@ -102,20 +99,33 @@ def slava_map_target(task, icons, labels, position, sync_state, frozen):
     return walk_target(task, match[0], position, sync_state, frozen)
 
 
-def slava_interaction_ready(task, icons, labels, position, route_goal=None, return_goal=None):
-    """Conservative local readiness check, not a server interaction radius."""
+def slava_return_target(task, icons, labels, position, sync_state, frozen, previous_point=None):
+    """Prefer a live NPC marker; if its label is out of range, match the
+    current marker to the NPC point confirmed earlier in this session."""
+    if normalize(task) != RETURN_TASK:
+        return None
+    match = slava_marker(icons, labels, position, 100)
+    if match is not None:
+        return walk_target(task, match[0], position, sync_state, frozen)
+    if not isinstance(previous_point, (tuple, list)) or len(previous_point) != 3:
+        return None
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in previous_point):
+        return None
+    candidates = []
+    for marker in icons.values():
+        point = marker.get("position")
+        if (marker.get("type") == 85 and marker.get("style") == 0
+                and isinstance(point, (tuple, list)) and len(point) == 3
+                and all(type(v) in (int, float) and math.isfinite(v) for v in point)
+                and math.dist(previous_point, point) <= 4):
+            candidates.append(point)
+    return walk_target(task, candidates[0], position, sync_state, frozen) if len(candidates) == 1 else None
+
+
+def slava_interaction_ready(task, icons, labels, position):
+    """Both visits need a current map marker corroborated by the NPC label."""
     if normalize(task) not in SLAVA_TASKS or xyz(position) is None:
         return False
-    if (normalize(task) == "вернуться к дяде славе" and xyz(return_goal) is not None
-            and math.dist(position, return_goal) <= 1.0
-            and sum(math.dist(position, p) <= 3.0 for p in slava_positions(labels)) == 1):
-        return True
-    if route_goal is not None:
-        # A recorded standing point can substitute for the map icon, but
-        # never for an actual nearby named NPC or the first quest.
-        return (normalize(task) == APPROACH_TASK and xyz(route_goal) is not None
-                and math.dist(position, route_goal) <= ARRIVAL
-                and sum(math.dist(position, p) <= 3.0 for p in slava_positions(labels)) == 1)
     match = slava_marker(icons, labels, position)
     return match is not None and math.dist(position, match[0]) <= 1.0
 
@@ -142,3 +152,53 @@ def kiosk_marker(task, icons, pickups, position=None):
                 matches.append((pickup_id, marker, location))
                 break
     return matches[0] if len(matches) == 1 else None
+
+
+def parking_marker(task, icons, previous_slava=None):
+    """Find a unique live parking quest marker, excluding the previous NPC."""
+    if normalize(task) != "подойти к парковке автомобилей":
+        return None
+    if not isinstance(icons, dict):
+        return None
+    candidates = []
+    for marker in icons.values():
+        if not isinstance(marker, dict) or marker.get("type") != 85 or marker.get("style") != 0:
+            continue
+        point = marker.get("position")
+        if not isinstance(point, (tuple, list)) or len(point) != 3:
+            continue
+        if not all(type(v) in (float, int) and math.isfinite(v) for v in point):
+            continue
+        candidates.append(tuple(point))
+    if len(candidates) != 1:
+        return None
+    point = candidates[0]
+    if (isinstance(previous_slava, (tuple, list)) and len(previous_slava) == 3
+            and all(type(v) in (float, int) and math.isfinite(v) for v in previous_slava)
+            and math.dist(previous_slava, point) <= 4):
+        return None  # The old NPC marker may still be visible.
+    return point
+
+
+def parking_map_target(task, icons, position, sync_state, frozen, previous_slava=None):
+    """Use a unique nearby live parking quest marker, never recorded coordinates."""
+    return walk_target(task, parking_marker(task, icons, previous_slava), position, sync_state, frozen)
+
+
+def parking_interaction_ready(task, icons, position, previous_slava=None):
+    """Require the current quest and arrival at its unique live marker."""
+    point = parking_marker(task, icons, previous_slava)
+    return (point is not None and isinstance(position, (list, tuple))
+            and len(position) == 3
+            and all(type(v) in (float, int) and math.isfinite(v) for v in position)
+            and math.dist(position, point) <= 1.0)
+
+
+def task_key(text):
+    return normalize(text).replace("ё", "е").replace("’", "'").replace("“", "'").replace("”", "'")
+
+
+def skip_label(text):
+    value = task_key(text)
+    return any(s in value for s in ("пропуст", "пропуск", "сократ", "прекратить обучение",
+                                     "закончить обучение", "завершить обучение", "stopq"))
