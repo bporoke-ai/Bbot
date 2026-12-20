@@ -2,37 +2,41 @@
 import math
 
 from story_gps import point
-from story_guard import task_key
+from story_guard import free_option, skip_label, task_key
 
 GARAGE = (2314.32, -2607.41, 20.98)
 # The recorded black preset is quoted at zero. Field m on opening is the balance.
 BLACK = "FF000000"
+
+
+def garage_marker(icons):
+    """The live styling marker can be offset slightly from the recorded stop."""
+    nearby = {p for value in icons.values() if (p := point(value)) and math.dist(p, GARAGE) <= 12}
+    return nearby.pop() if len(nearby) == 1 else None
+
+
 LINES = {
     "drive_shop": ("аккуратней там за рулем",),
-    "exit_shop": ("алло! ну что там, жить будешь?", "слушай, раз уж я тебе свою",
-                  "сгоняй в сервис и освежи ей краску"),
+    "enter_style_car": ("алло! ну что там, жить будешь?", "слушай, раз уж я тебе свою",
+                        "сгоняй в сервис и освежи ей краску"),
     "drive_style": ("цвет посолидней подбери", "мокрый асфальт", "у молодежи модный"),
     "after_paint": ("алло! блин, я же совсем забыл!", "там в 'ласточке' бензина", "срочно езжай на заправку"),
     "leave_fuel": ("ну что, на месте? и даже толкать не пришлось", "тогда канистру прикупи",
                    "и ремонтный набор не забудь"),
     "enter_second_car": ("слушай, а как у тебя с деньгами?", "если хочешь заработать"),
 }
+LATE_CALL_STAGES = {"drive_arzamas", "exit_mine", "enter_return_car"}
+CALL_STAGES = (set(LINES) - {"after_paint"}) | LATE_CALL_STAGES
 
 
 def line_duration(stage, index, data):
     lines = LINES.get(stage, ())
     text = task_key(data.get("t"))
     seconds = data.get("d")
-    if (index < len(lines) and text.startswith("дядя слава:") and lines[index] in text
-            and type(seconds) in (int, float) and 0 < seconds <= 60):
+    if (text.startswith("дядя слава: ") and not skip_label(text) and not data.get("b") and not data.get("c")
+            and type(seconds) in (int, float) and 0 < seconds <= 60
+            and (stage in LATE_CALL_STAGES or (index < len(lines) and lines[index] in text))):
         return seconds
-
-
-def free_option(row):
-    return (isinstance(row, dict) and row.get("currency", "RUB_GAME") == "RUB_GAME"
-            and not any(row.get(k) for k in ("paid", "premium", "donate", "disabled"))
-            and row.get("available", True) and row.get("enabled", True)
-            and all(str(row[k]).strip() in ("0", "0.0") for k in ("price", "cost", "total") if k in row))
 
 
 def black_available(data):
@@ -64,7 +68,7 @@ class TutorialGarage:
     def palette(self, data, now):
         if not self.arrived:
             return
-        if data.get("c") == 1 or data.get("open") is False:
+        if data.get("c") == 1 or data.get("open") is False or data.get("o") == 0:
             self.opened = None
             self.closed = self.sent
         elif not self.sent:

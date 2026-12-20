@@ -8,6 +8,9 @@ import math
 
 DRIVE_TASKS = frozenset({"drive_shop", "drive_style", "drive_fuel", "leave_fuel",
                          "drive_arzamas", "drive_mine", "return_final"})
+SHORT_DRIVES = DRIVE_TASKS - {"drive_style"}
+SHORT_WALKS = {"canister", "enter_shop", "repair_buy", "exit_second_shop", "enter_mine",
+               "uniform", "deliver_ore", "quit_mine", "exit_mine"}
 
 MAX_SEGMENT = 25.0
 MAX_HEIGHT = 4.0
@@ -27,6 +30,7 @@ class GPSFeed:
         self.race = None
         self.race_radius = ARRIVAL
         self.icons = {}
+        self.walked = set()
 
     def enter(self, stage):
         if stage != self.stage:
@@ -34,10 +38,15 @@ class GPSFeed:
             self.checkpoint = self.race = None
             self.race_radius = ARRIVAL
             self.icons.clear()
+            self.walked.clear()
 
     def set_checkpoint(self, value):
-        if self.stage in DRIVE_TASKS:
-            self.checkpoint = point(value[:3]) if value is not None else None
+        if self.stage is not None:
+            self.checkpoint = point(value[:3]) if isinstance(value, (tuple, list)) else None
+
+    def next_walk(self):
+        if self.stage in SHORT_WALKS and self.checkpoint not in self.walked:
+            return self.checkpoint
 
     def set_race(self, value):
         if self.stage in DRIVE_TASKS:
@@ -57,10 +66,11 @@ class GPSFeed:
     def snapshot(self):
         # A map icon alone is only a candidate, not confirmed road geometry.
         icons = tuple(set(self.icons.values()))
-        goal = self.checkpoint
+        goal = self.checkpoint if self.stage in DRIVE_TASKS else None
         if goal is None and len(icons) == 1:
             goal = icons[0]
-        return {"stage":self.stage, "goal":goal, "race":self.race, "race_radius":self.race_radius,
+        return {"stage":self.stage, "goal":goal, "checkpoint":self.checkpoint,
+                "race":self.race, "race_radius":self.race_radius,
                 "ambiguous": self.checkpoint is None and len(icons)>1}
 
 class LiveGPSDriver:
@@ -71,6 +81,8 @@ class LiveGPSDriver:
         self.reached = False
         self.radius = ARRIVAL
         self.owned = False
+        self.short_target = None
+        self.short_sent = set()
         self.failed = None
         self.goal = None
         self.status = "GPS: ожидание метки"
@@ -86,6 +98,8 @@ class LiveGPSDriver:
             self.stop(api)
             self.stage = stage
             self.current = self.expected = self.goal = None
+            self.short_target = None
+            self.short_sent.clear()
             self.reached = False
             self.radius = ARRIVAL
             self.failed = None
@@ -95,6 +109,40 @@ class LiveGPSDriver:
         self.stop(api)
         self.failed = self.status = reason
         return reason
+
+    def _short_leg(self, api, position, target):
+        """Fallback outside a recording. A map icon alone cannot start a drive."""
+        if target != self.short_target:
+            self.stop(api)
+            self.short_target = target
+        if target is None:
+            self.status = ("GPS · есть цель, жду контрольную точку" if self.goal else
+                           "GPS · жду дорожную метку")
+            return None
+        distance = math.dist(position, target)
+        if distance <= ARRIVAL:
+            self.stop(api)
+            self.short_sent.add(target)
+            self.status = "GPS · контрольная точка достигнута"
+            return None
+        if distance > MAX_SEGMENT or abs(position[2] - target[2]) > MAX_HEIGHT:
+            self.stop(api)
+            self.status = "GPS · жду более близкую контрольную точку"
+            return None
+        if api.getbottargetposition() is not None:
+            return None
+        if target in self.short_sent:
+            self.owned = False
+            self.status = "GPS · движение прервано, жду новую точку"
+            return None
+        self.short_sent.add(target)
+        result = api.MoveToCoord(*target, mode="vehicle", stop_on_dialog=True,
+                                 completion_distance=0.8, randomization=0)
+        if result is False:
+            return self._fail(api, "GPS · движок отклонил движение")
+        self.owned = True
+        self.status = "GPS · еду к контрольной точке " + str(target)
+        return self.status
 
     def tick(self, api, stage, position, ready, live):
         self.enter(api, stage)
@@ -109,6 +157,8 @@ class LiveGPSDriver:
             return None
         self.goal = point(live.get("goal"))
         race = live.get("race")
+        if not race and self.current is None and stage in SHORT_DRIVES:
+            return self._short_leg(api, position, point(live.get("checkpoint")))
         if not race:
             if self.current is not None and not self.reached:
                 if math.dist(position, self.current) <= self.radius:

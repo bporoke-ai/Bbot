@@ -39,11 +39,11 @@ def close_tutorial_guide(api):
     return api.session.send_json(KIOSK_GUIDE_INTERFACE, {"c": 1}, packet_name=GUIDE_CLOSE_PACKET)
 
 
-def food_choice(rows, cap):
+def food_choice(rows, cap, *, tutorial_tea=False):
     """Prefer the recorded dish, otherwise the cheapest available solid food."""
     if not isinstance(rows, list) or (cap is not None and (type(cap) is not int or cap <= 0)):
         return None
-    options, seen, duplicates = [], set(), set()
+    options, tea, seen, duplicates = [], [], set(), set()
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -58,13 +58,18 @@ def food_choice(rows, cap):
         if isinstance(price, str):
             match = PRICE.fullmatch(normalize(price))
             price = int(match[1]) if match else None
-        if (row.get("currency") != "RUB_GAME" or name not in FOODS
+        if (row.get("currency") != "RUB_GAME"
                 or type(price) is not int or price <= 0 or (cap is not None and price > cap)
                 or row.get("disabled") or row.get("premium") or row.get("donate")
                 or not row.get("available", True) or not row.get("enabled", True)
                 or row.get("item_id", item_id) != item_id):
             continue
-        options.append((name != FOODS[0], price, item_id, name))
+        if name in FOODS:
+            options.append((name != FOODS[0], price, item_id, name))
+        elif tutorial_tea and name == "чай" and price == 30:
+            tea.append((price, item_id, name))
+    if not options and len(tea) == 1 and tea[0][1] not in duplicates:
+        return tea[0]
     best = min((o for o in options if o[2] not in duplicates), default=None)
     return best[1:] if best else None
 
@@ -237,6 +242,7 @@ class KioskRun:
         self.menu_retried = False
         self.guide_reopened = False
         self.open = self.closed = self.plain = False
+        self.balance_menu = False
         self.opened_at = self.next_try = 0.0
         self.rows = None
         self.path_index = self.retries = 0
@@ -285,13 +291,14 @@ class KioskRun:
 
     def receive(self, data):
         self.menu_events += 1
-        if data.get("c") == 1 and data.get("o") != 1:
+        if data.get("o") == 0 or data.get("c") == 1 and data.get("o") != 1:
             if not self.open and self.food_notice_at is None and not self.guide_close_sent:
                 # The server may clear the GUI while streaming in the area.
                 # A close with no previous open should not stop the approach.
                 return
             self.generation += 1
             self.open, self.closed, self.plain, self.rows = False, True, False, None
+            self.balance_menu = False
             self.food_notice_at = None
             self.unsafe = False
             return
@@ -308,10 +315,14 @@ class KioskRun:
             self.open, self.closed = True, False
             self.rows = rows
             self.plain = set(data) == {"o"}
+            # The raksamp recording also has a client-side menu with balance only.
+            self.balance_menu = (self.story and set(data) == {"o", "m"} and type(data["o"]) is int
+                                 and type(data["m"]) is int and data["m"] >= 30)
         elif not self.closed and (self.open or rows is not None):
             if not self.open:
                 self.opened_at = time.monotonic()
             self.open, self.plain = True, False
+            self.balance_menu = False
             if rows is not None or any(k in data for k in ("currency", "premium", "donate")):
                 self.rows = rows or []
 

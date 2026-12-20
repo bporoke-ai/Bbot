@@ -570,9 +570,9 @@ class OtherMenus(unittest.TestCase):
     def test_no_phantom_dialog_and_no_stale_answer(self):
         self.assertFalse(active_dialog(dict(dialog("", "", "", 0), dialog_id=0)))
         self.assertTrue(active_dialog(dict(dialog("Другое", "", "", 0), dialog_id=0)))
-        d = dialog("Магазин 24/7", "1. Аптечка\t300 руб")
+        d = dialog("Магазин 24/7", "1. Ремонтный набор\t300 руб")
         self.api.GetDialog.return_value = d
-        self.actions.tick_dialog(self.api, "medkit_buy", d)
+        self.actions.tick_dialog(self.api, "repair_buy", d)
         self.assertFalse(self.actions.pending_dialog(d))
         self.assertTrue(self.actions.pending_dialog(dict(d, updated_at=2)))
 
@@ -584,15 +584,15 @@ class OtherMenus(unittest.TestCase):
         label = dict(text="Список\nтоваров\n{00FFFF}Введите /buy", position=(5, 5, 1))
         for pos in [(0, 0, 0), (5, 5, 0), (5, 5, 0)]:
             self.api.getbotposition.return_value = pos
-            self.actions.tick_shop(self.api, "medkit_buy", [label], pos, True)
+            self.actions.tick_shop(self.api, "repair_buy", [label], pos, True)
         self.api.MoveToCoord.assert_called_once()
         self.api.session.sync.send_player_sync.assert_called_once_with()
         self.api.sendchat.assert_called_once_with("/buy")
 
     def test_inventory_quantity_and_no_ambiguous_slot(self):
-        item = {"name": "Аптечка (1 ед.)", "ga": 55, "s": 2}
-        self.assertEqual(named_inventory_item([item], "аптечка", None), (55, 2))
-        self.assertIsNone(named_inventory_item([item, item], "аптечка", None))
+        item = {"name": "Ремонтный набор (1 ед.)", "ga": 55, "s": 2}
+        self.assertEqual(named_inventory_item([item], "ремонтный набор", None), (55, 2))
+        self.assertIsNone(named_inventory_item([item, item], "ремонтный набор", None))
 
     def test_shop_and_case_do_not_accept_premium_currency(self):
         d = dialog("Магазин 24/7", "6. Ремонтный набор\t799 BC")
